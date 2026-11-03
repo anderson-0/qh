@@ -1,32 +1,36 @@
-# Handoff: qh, 2026-10-19
+# Handoff: qh, 2026-11-03
 
 For a new coding-agent session, on this laptop or another one. Read this file, then [AGENTS.md](../AGENTS.md). Read `.handoff/README.md` once the private notes are in place. The [historical roadmap](superpowers/plans/ROADMAP.md) provides background; the current state and workflow below take precedence over stale progress and test-first instructions in older artifacts.
 
 ## State
 
 - **Release base:** commit `854502f`, tagged `v1.0.3`. Main has moved on; see the runtime baseline below. Check Git and GitHub for the current branch, PRs and CI.
-- **Released:** [v1.0.3](https://github.com/anderson-0/qh/releases/tag/v1.0.3), including Homebrew, the Postgres improvements and the MySQL work below. The release workflow passed. The native archive checksum/version, container version/labels, generated Homebrew cask checksum and official MCP registry entry were verified.
-- **Runtime baseline:** `c32fb6f`, the main merge of [PR #35](https://github.com/anderson-0/qh/pull/35). PRs #28, #30–#33 and #35 are merged and unreleased; v1.0.3 remains the latest published release.
+- **Released:** [v1.0.3](https://github.com/anderson-0/qh/releases/tag/v1.0.3), including Homebrew, the Postgres improvements (#14) and the MySQL cold-schema work (#18). The release workflow passed. The native archive checksum/version, container version/labels, generated Homebrew cask checksum and official MCP registry entry were verified.
+- **Runtime baseline:** `4e7abed`, the main merge of [PR #40](https://github.com/anderson-0/qh/pull/40). Everything merged after the `v1.0.3` tag is unreleased, including the runtime changes in PRs #21, #24–#28, #30–#33, #35 and #38–#40. v1.0.3 remains the latest published release. Merge dates below are GitHub's, in UTC.
 - **Error redaction:** [PR #35](https://github.com/anderson-0/qh/pull/35), merged by the maintainer at `c32fb6f` on 2026-10-19. Errors that qh shows to agents, API clients and CLI users omit every known connection secret; see `CHANGELOG.md`. The design and plan are private. Every task and the whole branch had independent reviews. On the final tree, full Docker-backed tests (MySQL 271.8 s), `make race`, vet and the MCP surface golden check passed. The MCP surface is unchanged and no paid benchmark was run. The branch was squashed into one commit before it was pushed.
+- **Network policy:** [PR #38](https://github.com/anderson-0/qh/pull/38), merged by the maintainer at `4b5e2d7` on 2026-10-22. Server mode (`qh serve --http`) also denies `64:ff9b::/96`, `64:ff9b:1::/48` and `::/96` by default, and its dialer accepts only TCP. `--allow-cidr` re-allows those ranges. Local mode, CLI flags, the REST API and the MCP surface are unchanged; no paid benchmark was run. PR CI passed. Locally, full Docker-backed `make test` passed. Local `make race` failed only because MySQL test containers did not start in time on a shared Docker host; CI ran the full race suite.
+- **SQLite on Windows:** [PR #39](https://github.com/anderson-0/qh/pull/39), merged by the maintainer at `a840b0d` on 2026-10-22, from commits `b09267b` and `682b0cc`. The new `internal/sqliteuri` package builds the `file:` URIs that the SQLite engine and the local store pass to the driver, in forms that Windows accepts. Linux and macOS URIs are unchanged. A new CI job, `sqlite-platforms`, runs the SQLite engine, store and URI tests on Linux, macOS and Windows; it passed. An independent review checked the URI forms. Follow-ups from the PR: `file:///C:/...` and `sqlite:///C:/...` DSNs still resolve wrongly in the engine's path parsing, and the engine refuses `\\?\` DSNs. Neither is a regression.
+- **Key-revocation notice:** [PR #40](https://github.com/anderson-0/qh/pull/40), merged by the maintainer at `4e7abed` on 2026-10-23. After each revocation, `qh key rm` (on stderr) and `DELETE /api/v1/keys/{id}` (in a `QH-Warning` header) state that only the selected key was revoked. Which keys a revocation removes is unchanged. The MCP surface is unchanged; no paid benchmark was run. PR CI passed. Each task and the whole branch had independent reviews. A full local run hit Docker overload from unrelated containers, so CI ran the full suite. The branch was squashed into one commit before it was pushed.
+- **Dependencies:** [PR #37](https://github.com/anderson-0/qh/pull/37), a Dependabot bump of `goreleaser/goreleaser-action` to 7.3.0, merged at `b7f13c9`. [PR #41](https://github.com/anderson-0/qh/pull/41), a Dependabot bump of `docker/login-action` to 4.7.0, is open.
 - **MySQL write cancellation:** [PR #28](https://github.com/anderson-0/qh/pull/28) merged at `61831b0` after explicit approval; both PR CI runs and post-merge CI passed. It follows the [approved design](superpowers/specs/2026-10-15-qh-mysql-write-timeout-design.md) and [plan](superpowers/plans/2026-10-15-qh-mysql-write-timeout.md). Full root tests (fresh MySQL: 344.538 s), root/benchmark vet, benchmark tests, focused race checks, four-version compatibility and independent reviews passed. [Controlled measurements](../bench/results/mysql-write-timeout-2026-10-15.md) show the cost: read-write SELECT p50 0.763 → 1.718 ms, UPDATE 2.004 → 2.940 ms, and an extra reserved control connection. The report states proxy, advisory-lock and transaction limits.
 - **Robustness fixes:** [PR #30](https://github.com/anderson-0/qh/pull/30) makes local-only CLI commands respect `QH_SERVER`; [PR #31](https://github.com/anderson-0/qh/pull/31) releases pool capacity and waiting requests after an opener panic; [PR #32](https://github.com/anderson-0/qh/pull/32) adds exclusive-rename master-key publication when hard links are unsupported. All are merged. The key-publication checks passed natively on Linux, macOS and Windows.
 - **Password edits:** [PR #33](https://github.com/anderson-0/qh/pull/33) merged the [approved design](superpowers/specs/2026-10-15-qh-password-edit-design.md) and [plan](superpowers/plans/2026-10-15-qh-password-edit.md). `qh conn edit NAME --password-stdin` updates qh's stored database credential, including through `--server`; it does not rotate the database account. PostgreSQL, MySQL/MariaDB and MongoDB preserve the other connection settings. SQLite rejects password edits. Task reviews and final independent review passed. Full root Docker-backed tests passed (fresh MySQL: 267.104 s), including real-engine authentication rotation and rollback checks. Root vet, focused lifecycle/conflict race checks and the MCP surface golden check passed. No paid benchmark was run; the MCP surface is unchanged.
-- **Current work:** roadmap item 6, security hardening, is in progress. Its first piece, error redaction, is merged. The next piece has a private plan, written and independently reviewed, that waits for the maintainer's approval; no code exists for it. The remaining pieces need their own approved designs. Roadmap item 2's speed acceptance remains open; items 3–5 are complete. PR #29 remains open for review only: its roadmap delta is under `superpowers/`, which the rules exclude from commits, so do not merge it unchanged. No tag, release or paid run is authorized.
+- **Current work:** roadmap item 6, security hardening, is in progress. Three pieces are merged: error redaction (#35), network policy (#38) and the key-revocation notice (#40). Further pieces are tracked privately in `.handoff/`; each has its own spec, plan and status file. Some have approved plans and local, unpushed work. Read their status files before continuing, and do not push a security branch without the maintainer's approval. Roadmap item 2's speed acceptance remains open; items 3–5 are complete. PR #29 was closed without merging on 2026-10-21; its roadmap delta is under `superpowers/`, which the rules exclude from commits. No tag, release or paid run is authorized.
 - **External:** the Docker MCP catalog entry, [docker/mcp-registry#5680](https://github.com/docker/mcp-registry/pull/5680), waits for Docker's review. Its source is the fork `anderson-0/mcp-registry`, branch `add-qh`, file `servers/qh/server.yaml`. If Docker asks for changes, edit that branch.
 - **Third-party listing:** mcprush.com listed the image unasked as `anderson-0/qh-mcp` and emailed the user a "claim your listing" link.
   - The site is unknown, and its pages refuse automated fetches.
   - Advice given: don't use the email's links; claiming is optional.
   - If the user wants it checked, open the listing directly without signing in and compare its description and install steps with the README.
 - **Local leftovers:** on the previous laptop, six untracked trial benchmark directories (`bench/results/2026-10-10T*`) and an unrelated video were left untouched. They are not on the current laptop. Ask before deleting them.
-- **Private notes:** `.handoff/` is git-ignored and holds the audit, the designs, the plans and the decision journal. A normal clone does not have it. The current laptop's notes are newer than the 2026-10-16 transfer bundle. Before moving to another machine, make a new private bundle from them. Never commit that directory or a bundle.
+- **Private notes:** `.handoff/` is git-ignored and holds the audit, the designs, the plans, their status files and the decision journal. A normal clone does not have it. The current laptop's notes are newer than the 2026-10-16 transfer bundle. Before moving to another machine, make a new private bundle from them. Never commit that directory or a bundle.
 
 ## Continue on another laptop
 
 ### What is saved and what is not
 
-All completed runtime changes through PR #35 are on main at `c32fb6f`. No unfinished runtime patch needs to be cherry-picked. The current laptop keeps one local branch, `backup/credential-redaction-reviewed`, which holds PR #35's history before the squash; it was never pushed. This handoff is a documentation-only change; use `git rev-parse HEAD` for its containing commit rather than expecting this file to embed its own final SHA.
+All completed runtime changes through PR #40 are on main at `4e7abed`. Unmerged security work is local and unpushed, so a clone does not have it. The private status files say where it is; move it to another machine only through a private channel. The current laptop also keeps three backup branches that were never pushed: `backup/credential-redaction-reviewed`, `backup/network-policy-unsquashed` and `backup/key-revocation-reviewed`. They hold the history of PRs #35, #38 and #40 before each was squashed. This handoff is a documentation-only change; use `git rev-parse HEAD` for its containing commit rather than expecting this file to embed its own final SHA.
 
-The original docs branch `codex/roadmap-after-mysql-cancellation` at `e392d0b` contains the historical PR #29 refresh. Do not merge or cherry-pick it wholesale: it changes `docs/superpowers/plans/ROADMAP.md`. The updated roadmap is retained privately as `.handoff/laptop-transfer/roadmap-after-robustness.md`. The current progress summary in this handoff is sufficient to resume without committing that excluded file. Historical `superpowers/` files already in main are not removed.
+The original docs branch `codex/roadmap-after-mysql-cancellation` at `e392d0b` contains the historical PR #29 refresh; PR #29 is closed. Do not merge or cherry-pick it wholesale: it changes `docs/superpowers/plans/ROADMAP.md`. The updated roadmap is retained privately as `.handoff/laptop-transfer/roadmap-after-robustness.md`. The current progress summary in this handoff is sufficient to resume without committing that excluded file. Historical `superpowers/` files already in main are not removed.
 
 Current ordered progress:
 
@@ -34,8 +38,8 @@ Current ordered progress:
 2. Engine speed acceptance: still open. The profiling reports below do not prove qh beats the fastest rival across engines. Do not restart optimization without a measured hypothesis.
 3. Current dbhub comparison: complete on the measured commit, with a narrow margin over the token target.
 4. Correctness and MCP argument-error fixes: merged, PRs #24–#27.
-5. MySQL write cancellation and robustness/password work: merged, PRs #28 and #30–#33.
-6. Security hardening: in progress. The maintainer approved the first sections of the private design. Error redaction is merged (PR #35). The next piece's private plan waits for approval. The later pieces still need policy decisions and their own designs. Maintainer choices are recorded in the private notes.
+5. MySQL write cancellation and robustness/password work: merged, PRs #28 and #30–#33. The Windows SQLite fix is merged too, PR #39.
+6. Security hardening: in progress. Three pieces are merged: error redaction (PR #35), network policy (PR #38) and the key-revocation notice (PR #40). Further pieces are tracked privately in `.handoff/`, each with its own spec, plan and status file. Some have approved plans and local, unpushed work. Maintainer choices are recorded in the private notes.
 7. Other deferred cleanup remains in the historical roadmap/private audit; it has not been silently folded into the security scope.
 
 ### Restore the development checkout
@@ -63,17 +67,17 @@ Use the maintainer's RTK wrapper for shell commands when installed; the previous
 
 ### Restore private continuity separately
 
-The last transfer artifact was `qh-private-handoff-2026-10-16.tar.gz`. It predates the error-redaction work and the next piece's plan, so make a fresh bundle from the current laptop's `.handoff/` before moving machines. Transfer it through a private channel; do not upload it to the public repository, attach it to a public issue/PR or put it in the checkout's root. That bundle contains the selected private audit, design, decision journal and excluded roadmap snapshot under `.handoff/`, plus a private transfer manifest. It contains no `.env.local`, API credentials, qh master key or saved database configuration.
+The last transfer artifact was `qh-private-handoff-2026-10-16.tar.gz`. It predates all security-hardening work from error redaction on, so make a fresh bundle from the current laptop's `.handoff/` before moving machines. Transfer it through a private channel; do not upload it to the public repository, attach it to a public issue/PR or put it in the checkout's root. That bundle contains the selected private audit, design, decision journal and excluded roadmap snapshot under `.handoff/`, plus a private transfer manifest. It contains no `.env.local`, API credentials, qh master key or saved database configuration.
 
 Inspect the archive listing before extracting it into this checkout. It should contain only `.handoff/` paths:
 
 ```bash
-tar -tzf /path/to/qh-private-handoff-2026-10-16.tar.gz
-tar -xzf /path/to/qh-private-handoff-2026-10-16.tar.gz -C .
+tar -tzf /path/to/qh-private-handoff-DATE.tar.gz
+tar -xzf /path/to/qh-private-handoff-DATE.tar.gz -C .
 git check-ignore .handoff/README.md
 ```
 
-Read `.handoff/TRANSFER.md` and `.handoff/README.md` first, then the current private design and its plans. Some older audit entries are stale; the current design separates code-verified findings from reproductions that were never run. Preserve the recorded maintainer choices. Restoring these notes approves nothing: no security fix or implementation plan.
+Read `.handoff/TRANSFER.md` and `.handoff/README.md` first, then the current private designs, plans and status files. Some older audit entries are stale; the current design separates code-verified findings from reproductions that were never run. Preserve the recorded maintainer choices. Restoring these notes approves nothing: no security fix or implementation plan.
 
 If the private bundle is unavailable, stop security implementation and request the private notes from the maintainer. Public Git history is enough to continue ordinary development, but it deliberately omits the private backlog and its design decisions.
 
@@ -81,11 +85,12 @@ Credentials and local saved connections need separate manual setup. The user cre
 
 ### Verify and resume
 
-Checkpoint on 2026-10-19, on the current laptop:
-- The fresh baseline on main before the redaction work passed: `go vet ./...` and full Docker-backed `go test ./...`.
-- PR #35's final tree passed `gofmt`, vet, full Docker-backed tests, `make race`, the MCP golden check and a CGO-disabled build.
+Checkpoint on 2026-11-03, on the current laptop:
+- Main is at `4e7abed`. Post-merge CI passed on `4b5e2d7` (#38), `a840b0d` (#39) and `4e7abed` (#40).
+- PR CI passed for #38–#40, including `secret-platforms` and, for #39, `sqlite-platforms` on Linux, macOS and Windows.
+- Each PR body records its local checks and their limits. #38 and #40 hit Docker load limits locally and relied on CI for the full race or full test run.
 
-This handoff update changes only this file. Verify CI and the actual main SHA through GitHub and Git rather than trusting the SHAs recorded here.
+This handoff update changes only this file and ran no tests. Verify CI and the actual main SHA through GitHub and Git rather than trusting the SHAs recorded here.
 
 ```bash
 go mod download
@@ -96,20 +101,26 @@ make build
 gh pr list
 ```
 
-The full suite needs Docker. The current CI runs vet, `go test -race -timeout 30m ./...`, a CGO-disabled build, and native secret-publication race tests on Linux/macOS/Windows. Go tests may use cache unless `-count=1` is requested; distinguish cached checks from fresh measurements. No new paid benchmark or release is part of this handoff.
+The full suite needs Docker. The current CI runs vet, `go test -race -timeout 30m ./...`, a CGO-disabled build, native secret-publication race tests on Linux/macOS/Windows, and the SQLite engine, store and URI tests on Linux/macOS/Windows (`sqlite-platforms`). Go tests may use cache unless `-count=1` is requested; distinguish cached checks from fresh measurements. No new paid benchmark or release is part of this handoff.
 
 Suggested skills: spec/design and implementation planning, scoped implementation, independent review, and verification. Keep specs/plans private and uncommitted. Apply direct user instructions over any skill that requests TDD, test-first work, or committing `superpowers/` artifacts.
 
 Exact continuation prompt:
 
-> Read AGENTS.md, docs/HANDOFF.md and the restored .handoff/TRANSFER.md and README.md. Verify Git and GitHub state. Resume security hardening at the next piece's pending plan approval; preserve the recorded maintainer policy choices. Do not reimplement merged PRs #30–#33 or #35, commit private notes or superpowers contents, run a paid benchmark, merge, tag or release without the required authorization. Use spec-driven development, not TDD.
+> Read AGENTS.md, docs/HANDOFF.md and the restored .handoff/TRANSFER.md and README.md. Verify Git and GitHub state. Resume security hardening from the status files of the pieces tracked in .handoff/; each piece has its own spec, plan and status file. Preserve the recorded maintainer policy choices. Do not push a security branch without the maintainer's approval. Do not reimplement merged PRs #30–#33, #35 or #38–#40, commit private notes or superpowers contents, run a paid benchmark, merge, tag or release without the required authorization. Use spec-driven development, not TDD.
 
-## What happened in the last session
+## What happened in recent sessions
 
 Most recent first:
 
 | PR | What | Notes |
 |---|---|---|
+| #41 | Dependabot: `docker/login-action` 4.6.0 → 4.7.0 | Open. |
+| #40 | Key-revocation notice | Merged by the maintainer at `4e7abed`. `qh key rm` (on stderr) and `DELETE /api/v1/keys/{id}` (in a `QH-Warning` header) state that only the selected key was revoked. Which keys are revoked is unchanged. PR CI passed; every task and the whole branch had independent reviews. Squashed into one commit before it was pushed. |
+| #39 | SQLite on Windows | Merged by the maintainer at `a840b0d`. New `internal/sqliteuri` builds the driver's `file:` URIs for the engine and the store; Linux and macOS URIs are unchanged. New `sqlite-platforms` CI job on Linux, macOS and Windows passed. DSN path-parsing follow-ups are listed under State. |
+| #38 | Network policy | Merged by the maintainer at `4b5e2d7`. Server mode denies `64:ff9b::/96`, `64:ff9b:1::/48` and `::/96` by default and dials only TCP; `--allow-cidr` re-allows the ranges. Local mode and the MCP surface are unchanged. PR CI passed; locally, full Docker tests passed and CI ran the full race suite. |
+| #37 | Dependabot: `goreleaser/goreleaser-action` 7.2.3 → 7.3.0 | Merged at `b7f13c9`. |
+| #36 | Handoff after error redaction | Docs only. |
 | #35 | Error redaction | Merged by the maintainer at `c32fb6f`. Errors omit every known connection secret at any length; a connection string qh cannot parse fails with fixed text. Every task and the whole branch had independent reviews. Full Docker tests, `make race` and the MCP golden check passed on the final tree. Squashed into one commit before it was pushed. |
 | #33 | Password-only connection edits | Merged after explicit approval at `c1de372`; PR CI, task reviews, final review and full Docker-backed tests passed. Local/remote edits preserve other settings and reject SQLite. |
 | #32 | Master-key publication without hard links | Merged after explicit approval at `21b463d`; PR CI and independent review passed, including native Linux/macOS/Windows checks. Existing keys are never replaced. |
@@ -140,7 +151,7 @@ Release 1.0.3 is complete. Roadmap item 2 remains open. MongoDB profiling found 
 
 The MySQL follow-up found `COLUMNS` on the critical path: 13.6 ms as the first query on a fresh MySQL connection, including connecting; 15.8 ms alongside the other catalog queries. Removing the remaining SQL sorts saves roughly 0.5–1.0 ms per isolated query but has no demonstrated end-to-end gain. Two unchanged-code MCP runs measured qh at 22.4 ms, versus Toolbox at 21.3 and 24.2 ms. The initial qh samples were 181.9–215.2 ms before the running database warmed. See [the full profile and timing limits](../bench/results/mysql-catalog-profile-2026-10-15.md).
 
-No further SQL rewrite is justified by these checks. SQLite needs no engine rewrite on current evidence. MongoDB still does more work than the rival's names-only response. Roadmap item 2's fastest-rival acceptance remains open. Any further engine change needs a new measured hypothesis; a separate first-ever catalog metric could make the initial MySQL cost visible. Roadmap item 3 is now measured: the full dbhub refresh passed all criteria on 360 paired tasks, with 40.239% fewer tokens and equal 100% accuracy. Its margin over the 40% target is small, so preserve the MCP surface. The first fix in item 4, retaining multiple foreign keys per column, is merged in PR #24. The SDK argument-error fix is merged in PR #25. The Postgres cancellation fix is merged in PR #26. The MySQL/MariaDB cancellation classifier fix is merged in PR #27. PR #28 adds server-side stopping of timed-out MySQL writes and is merged. Its tests observe actual server work, locks and rollback; the report records the control-connection overhead and limits. PRs #30–#33 complete the remaining item 5 fixes: local-only CLI checks, pool-opener panic recovery, portable master-key publication and password-only connection edits. These changes are merged and unreleased. Item 6, security hardening, is in progress: error redaction is merged in PR #35, and the next piece's private plan waits for the maintainer's approval. Keep its details private and follow `SECURITY.md`. PR #29's current-state corrections are carried here; its excluded roadmap snapshot is in the private notes. Each implementation, merge, tag, release and paid run needs its own approval.
+No further SQL rewrite is justified by these checks. SQLite needs no engine rewrite on current evidence. MongoDB still does more work than the rival's names-only response. Roadmap item 2's fastest-rival acceptance remains open. Any further engine change needs a new measured hypothesis; a separate first-ever catalog metric could make the initial MySQL cost visible. Roadmap item 3 is now measured: the full dbhub refresh passed all criteria on 360 paired tasks, with 40.239% fewer tokens and equal 100% accuracy. Its margin over the 40% target is small, so preserve the MCP surface. The first fix in item 4, retaining multiple foreign keys per column, is merged in PR #24. The SDK argument-error fix is merged in PR #25. The Postgres cancellation fix is merged in PR #26. The MySQL/MariaDB cancellation classifier fix is merged in PR #27. PR #28 adds server-side stopping of timed-out MySQL writes and is merged. Its tests observe actual server work, locks and rollback; the report records the control-connection overhead and limits. PRs #30–#33 complete the remaining item 5 fixes: local-only CLI checks, pool-opener panic recovery, portable master-key publication and password-only connection edits. PR #39 later fixed SQLite on Windows. These changes are merged and unreleased. Item 6, security hardening, is in progress: three pieces are merged in PRs #35, #38 and #40, and further pieces are tracked privately. Keep their details private and follow `SECURITY.md`. PR #29's current-state corrections are carried here; its excluded roadmap snapshot is in the private notes. Each implementation, merge, tag, release and paid run needs its own approval.
 
 For further profiling, keep using the method that worked for Postgres:
 

@@ -378,6 +378,11 @@ qh --key "$ADMIN" --workspace team key create --scopes query,manage   # admin ke
 - Prefer `QH_KEY` to `--key`: command-line arguments are visible to other users of the machine and saved in shell history.
 - `mcp`, `serve` and `masterkey` always run locally.
 
+## MySQL and MariaDB
+
+- **SQL mode and character set.** qh refuses MySQL and MariaDB sessions whose `sql_mode` changes how SQL is quoted (`ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, modes that include them such as `ANSI`, and modes qh does not recognize), or whose client character set is not `utf8mb4`, `utf8mb3`, `latin1` or `ascii`. Set a supported `sql_mode` in the connection string to override a server default.
+- **Connections.** Each MySQL and MariaDB `query` call uses a new database session, closed afterwards. Each call pays for one connection and authentication, which costs more over TLS, slow authentication or long distances. With several concurrent calls, throughput is lower than with reused sessions. MySQL read-write calls can use up to twice `pool_size` connections. Server limits such as `max_user_connections` and `MAX_CONNECTIONS_PER_HOUR` count these connections.
+
 ## MongoDB
 
 ```bash

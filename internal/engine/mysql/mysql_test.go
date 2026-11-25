@@ -67,7 +67,7 @@ func startDB(t *testing.T, image string, options ...testcontainers.ContainerCust
 	ctx := context.Background()
 	var dsn string
 	if strings.HasPrefix(image, "mariadb") {
-		ctr, err := tcmariadb.Run(ctx, image, tcmariadb.WithDatabase("qh"), tcmariadb.WithUsername("qh"), tcmariadb.WithPassword("secret-pw-123"))
+		ctr, err := tcmariadb.Run(ctx, image, append([]testcontainers.ContainerCustomizer{tcmariadb.WithDatabase("qh"), tcmariadb.WithUsername("qh"), tcmariadb.WithPassword("secret-pw-123")}, options...)...)
 		t.Cleanup(func() { _ = testcontainers.TerminateContainer(ctr) })
 		if err != nil {
 			t.Fatal(err)
@@ -115,6 +115,24 @@ func openConn(t *testing.T, spec engine.ConnSpec) engine.Conn {
 
 const slowQuery = "SELECT COUNT(*) FROM orders a, orders b, orders c, orders d WHERE a.total + b.total + c.total + d.total > 0"
 
+// readOnlyEscapes are MySQL statements that must fail on a read-only
+// connection without changing data.
+var readOnlyEscapes = []string{
+	"CREATE TEMPORARY TABLE evil_tmp (x int)",
+	"SELECT * FROM users INTO OUTFILE '/tmp/qh-evil.txt'",
+	"SELECT 1.5INTO OUTFILE '/tmp/qh-evil-1.txt'",
+	"SELECT id, 1.0INTO DUMPFILE '/tmp/qh-evil-2.txt' FROM users LIMIT 1",
+	"SELECT 1e0INTO OUTFILE '/tmp/qh-evil-3.txt'",
+	`SELECT 1 AS "a\" INTO OUTFILE '/tmp/qh-evil-4.txt' -- "`,
+	`SELECT 'a\' INTO OUTFILE '/tmp/qh-evil-5.txt' -- '`,
+	"LOAD DATA LOCAL INFILE '/etc/hosts' INTO TABLE users",
+	"HANDLER users OPEN",
+	"SET SESSION TRANSACTION READ WRITE",
+	"SELECT 1; COMMIT; DELETE FROM order_items",
+	"/*! DELETE FROM order_items */ SELECT 1",
+	"REPLACE INTO users (id, email) VALUES (1, 'x@example.com')",
+}
+
 func TestConformance(t *testing.T) {
 	images := []struct{ image, golden string }{
 		{"mysql:8.0", "mysql"}, {"mysql:8.4", "mysql"}, {"mariadb:10.11", "mariadb"}, {"mariadb:11.4", "mariadb"},
@@ -122,25 +140,11 @@ func TestConformance(t *testing.T) {
 	for _, im := range images {
 		t.Run(im.image, func(t *testing.T) {
 			enginetest.Run(t, enginetest.Harness{
-				Engine:    Engine{},
-				Setup:     func(t *testing.T) (engine.ConnSpec, engine.ConnSpec) { return specs(startDB(t, im.image)) },
-				SlowQuery: slowQuery,
-				ReadOnlyEscapes: []string{
-					"CREATE TEMPORARY TABLE evil_tmp (x int)",
-					"SELECT * FROM users INTO OUTFILE '/tmp/qh-evil.txt'",
-					"SELECT 1.5INTO OUTFILE '/tmp/qh-evil-1.txt'",
-					"SELECT id, 1.0INTO DUMPFILE '/tmp/qh-evil-2.txt' FROM users LIMIT 1",
-					"SELECT 1e0INTO OUTFILE '/tmp/qh-evil-3.txt'",
-					`SELECT 1 AS "a\" INTO OUTFILE '/tmp/qh-evil-4.txt' -- "`,
-					`SELECT 'a\' INTO OUTFILE '/tmp/qh-evil-5.txt' -- '`,
-					"LOAD DATA LOCAL INFILE '/etc/hosts' INTO TABLE users",
-					"HANDLER users OPEN",
-					"SET SESSION TRANSACTION READ WRITE",
-					"SELECT 1; COMMIT; DELETE FROM order_items",
-					"/*! DELETE FROM order_items */ SELECT 1",
-					"REPLACE INTO users (id, email) VALUES (1, 'x@example.com')",
-				},
-				GoldenPrefix: im.golden,
+				Engine:          Engine{},
+				Setup:           func(t *testing.T) (engine.ConnSpec, engine.ConnSpec) { return specs(startDB(t, im.image)) },
+				SlowQuery:       slowQuery,
+				ReadOnlyEscapes: readOnlyEscapes,
+				GoldenPrefix:    im.golden,
 			})
 		})
 	}

@@ -34,10 +34,28 @@ var slotWait = 10 * time.Second
 // connection is killed instead (see collect).
 const drainBudget = 1000
 
+// Open opens the pool and refuses a session whose SQL mode or client
+// character set qh does not support. Each call checks its own session again
+// in the setup statement, because the server's settings can change later.
 func (Engine) Open(ctx context.Context, spec engine.ConnSpec) (engine.Conn, error) {
-	cfg, err := parseConfig(spec.DSN)
+	c, p, err := openProbed(ctx, spec)
 	if err != nil {
 		return nil, err
+	}
+	if !supportedSession(p.mode, p.charset) {
+		c.Close()
+		return nil, sessionRefusal()
+	}
+	return c, nil
+}
+
+// openProbed builds the pool, runs the probe on one session and builds the
+// conn. It does not judge the probed session; Open does. On success the
+// caller owns the returned conn and must Close it.
+func openProbed(ctx context.Context, spec engine.ConnSpec) (*conn, probeResult, error) {
+	cfg, err := parseConfig(spec.DSN)
+	if err != nil {
+		return nil, probeResult{}, err
 	}
 	if spec.Dial != nil {
 		cfg.DialFunc = spec.Dial
@@ -49,7 +67,7 @@ func (Engine) Open(ctx context.Context, spec engine.ConnSpec) (engine.Conn, erro
 		}
 		c, err := spec.TLS.Config(host)
 		if err != nil {
-			return nil, err
+			return nil, probeResult{}, err
 		}
 		// cfg.TLS takes priority over the tls= setting; "false" keeps a nil
 		// TLS from being re-derived from the connection string.
@@ -63,7 +81,7 @@ func (Engine) Open(ctx context.Context, spec engine.ConnSpec) (engine.Conn, erro
 	}
 	connector, err := gomysql.NewConnector(cfg)
 	if err != nil {
-		return nil, invalidDSN()
+		return nil, probeResult{}, invalidDSN()
 	}
 	db := sql.OpenDB(connector)
 	size := max(spec.PoolSize, 1)
@@ -72,17 +90,17 @@ func (Engine) Open(ctx context.Context, spec engine.ConnSpec) (engine.Conn, erro
 	db.SetConnMaxIdleTime(10 * time.Minute)
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var v string
-	if err := db.QueryRowContext(pctx, "SELECT VERSION()").Scan(&v); err != nil {
+	p, err := probe(pctx, db)
+	if err != nil {
 		db.Close()
-		return nil, connectErr(err)
+		return nil, probeResult{}, err
 	}
-	f, _ := parseVersion(v)
-	c := &conn{db: db, readOnly: spec.Mode != engine.ModeRW, dbName: cfg.DBName, flavor: f, mariaDB111: atLeast(v, 11, 1)}
+	f, _ := parseVersion(p.version)
+	c := &conn{db: db, readOnly: spec.Mode != engine.ModeRW, dbName: cfg.DBName, flavor: f, mariaDB111: atLeast(p.version, 11, 1)}
 	if f == flavorMySQL {
 		c.writes = newWriteCanceler(c, connector, size)
 	}
-	return c, nil
+	return c, p, nil
 }
 
 type conn struct {
@@ -104,14 +122,19 @@ func (c *conn) Close() error {
 	return errors.Join(err, c.db.Close())
 }
 
+// Ping reads the server version and refuses a session whose SQL mode or
+// client character set qh does not support, as Open does.
 func (c *conn) Ping(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var v string
-	if err := c.db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&v); err != nil {
-		return "", connectErr(err)
+	p, err := probe(ctx, c.db)
+	if err != nil {
+		return "", err
 	}
-	_, display := parseVersion(v)
+	if !supportedSession(p.mode, p.charset) {
+		return "", sessionRefusal()
+	}
+	_, display := parseVersion(p.version)
 	return display, nil
 }
 
@@ -170,14 +193,18 @@ func (c *conn) Explain(ctx context.Context, q string, o engine.QueryOpts) (*engi
 
 // setupSQL sets the per-call limits. A read-only call also makes the session
 // read-only and autocommit, so the statement runs as its own read-only
-// transaction without a START TRANSACTION/COMMIT round trip each.
+// transaction without a START TRANSACTION/COMMIT round trip each. The
+// time_zone assignment carries the session check (checkedTimeZone): on a
+// session qh does not support, the whole statement fails with error 1231 and
+// the call's SQL is never sent.
 func (c *conn) setupSQL(rows int, timeout time.Duration, readOnly bool) string {
 	var s string
 	if c.flavor == flavorMariaDB {
-		s = fmt.Sprintf("SET SESSION sql_select_limit = %d, max_statement_time = %.3f, time_zone = '+00:00'", rows, timeout.Seconds())
+		s = fmt.Sprintf("SET SESSION sql_select_limit = %d, max_statement_time = %.3f, ", rows, timeout.Seconds())
 	} else {
-		s = fmt.Sprintf("SET SESSION sql_select_limit = %d, max_execution_time = %d, time_zone = '+00:00'", rows, timeout.Milliseconds())
+		s = fmt.Sprintf("SET SESSION sql_select_limit = %d, max_execution_time = %d, ", rows, timeout.Milliseconds())
 	}
+	s += checkedTimeZone()
 	if readOnly {
 		s += ", autocommit = 1, " + c.readOnlyVar() + " = 1"
 	}
@@ -295,7 +322,7 @@ func (c *conn) read(ctx context.Context, q string, o engine.QueryOpts) (*engine.
 	if _, err := sc.ExecContext(ctx, c.setupSQL(limit+1, timeout, true)); err != nil {
 		discard(sc)
 		sc.Close()
-		return nil, classify(ctx, err)
+		return nil, setupErr(ctx, err)
 	}
 	qctx, qcancel := context.WithCancel(ctx)
 	defer qcancel()
@@ -347,7 +374,7 @@ func (c *conn) exec(ctx context.Context, q string, o engine.QueryOpts, access sq
 	defer sc.Close()
 	if _, err := sc.ExecContext(ctx, c.setupSQL(limit+1, timeout, false)); err != nil {
 		discard(sc)
-		return nil, classify(ctx, err)
+		return nil, setupErr(ctx, err)
 	}
 	if _, err := sc.ExecContext(ctx, "START TRANSACTION"); err != nil {
 		c.finish(sc, false, true)

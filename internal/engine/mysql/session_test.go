@@ -2,13 +2,16 @@ package mysql
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -459,5 +462,81 @@ func TestSetupErr(t *testing.T) {
 	}
 	if setupRefused(nil) {
 		t.Error("setupRefused(nil) = true")
+	}
+}
+
+// TestPingSessionCheck runs Ping over a scripted session that answers the
+// probe. A refused session gives the session refusal, a supported one the
+// display version, and a failed probe the connection error from connectErr.
+func TestPingSessionCheck(t *testing.T) {
+	probeFailure := &gomysql.MySQLError{Number: 1045, Message: "Access denied for user 'reader'"}
+	for _, tt := range []struct {
+		name    string
+		row     []driver.Value
+		err     error
+		version string // the display version; empty when Ping fails
+	}{
+		{name: "refused mode", row: []driver.Value{"8.0.40", "ANSI_QUOTES", "utf8mb4"}},
+		{name: "refused composite", row: []driver.Value{"10.11.9-MariaDB-ubu2204", "PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,MSSQL", "utf8mb4"}},
+		{name: "refused character set", row: []driver.Value{"8.4.3", mysql8DefaultMode, "big5"}},
+		{name: "supported MySQL", row: []driver.Value{"8.0.40", mysql8DefaultMode, "utf8mb4"}, version: "MySQL 8.0.40"},
+		{name: "supported MariaDB", row: []driver.Value{"11.4.3-MariaDB-ubu2404", mariaDBDefaultMode, "latin1"}, version: "MariaDB 11.4.3"},
+		{name: "empty mode", row: []driver.Value{"8.4.3", "", "utf8mb4"}, version: "MySQL 8.4.3"},
+		{name: "probe failure", err: probeFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &scriptConnector{handle: func(_ context.Context, _ int, q string, _ []driver.NamedValue) ([][]driver.Value, error) {
+				if q != probeSQL {
+					t.Errorf("unexpected SQL: %q", q)
+					return nil, errors.New("unexpected SQL")
+				}
+				if tt.err != nil {
+					return nil, tt.err
+				}
+				return [][]driver.Value{tt.row}, nil
+			}}
+			c := &conn{db: scriptDB(t, s)}
+			version, err := c.Ping(context.Background())
+			if events := s.snapshot(); len(events) != 1 || events[0] != "1:"+probeSQL {
+				t.Errorf("events = %v; want the probe alone", events)
+			}
+			switch {
+			case tt.err != nil:
+				want := connectErr(tt.err)
+				if !reflect.DeepEqual(err, want) || version != "" {
+					t.Fatalf("Ping = %q, %#v; want connectErr's %#v", version, err, want)
+				}
+				if e := qerr.From(err); e.Category != qerr.ConnectionFailed || e.Message == refusalMessage || !errors.Is(err, probeFailure) {
+					t.Fatalf("Ping error = %#v", e)
+				}
+			case tt.version == "":
+				if version != "" {
+					t.Errorf("Ping version = %q on a refused session", version)
+				}
+				assertRefusal(t, err)
+			default:
+				if err != nil || version != tt.version {
+					t.Fatalf("Ping = %q, %v; want %q", version, err, tt.version)
+				}
+			}
+		})
+	}
+}
+
+// TestSessionRefusalTextInRenderingTests requires the MCP and HTTP rendering
+// tests, which cannot reach sessionRefusal, to carry its exact message and
+// hint.
+func TestSessionRefusalTextInRenderingTests(t *testing.T) {
+	r := sessionRefusal()
+	for _, path := range []string{"../../mcpserver/refusal_test.go", "../../httpapi/refusal_test.go"} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{r.Message, r.Hint} {
+			if !strings.Contains(string(b), strconv.Quote(s)) {
+				t.Errorf("%s does not hold the refusal text %s", path, strconv.Quote(s))
+			}
+		}
 	}
 }

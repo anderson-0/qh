@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strings"
@@ -126,6 +127,21 @@ func checkedTimeZone() string {
 // probeSQL reads the server version and the two session settings that
 // supportedSession judges, in one round trip.
 const probeSQL = "SELECT VERSION(), @@SESSION.sql_mode, @@SESSION.character_set_client"
+
+// probeResult is what probeSQL reads from one pooled session.
+type probeResult struct {
+	version, mode, charset string
+}
+
+// probe runs probeSQL on a session from db. It applies no rule; callers
+// judge the result with supportedSession. A failure is mapped by connectErr.
+func probe(ctx context.Context, db *sql.DB) (probeResult, error) {
+	var p probeResult
+	if err := db.QueryRowContext(ctx, probeSQL).Scan(&p.version, &p.mode, &p.charset); err != nil {
+		return probeResult{}, connectErr(err)
+	}
+	return p, nil
+}
 
 // sessionRefusal is the error for a session that supportedSession or the
 // setup check refuses. It has no cause and never includes the session's mode

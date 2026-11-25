@@ -57,6 +57,10 @@ type writeCall struct {
 	capRequest                chan struct{}
 	queryBad, controlBad      bool
 	discardAfter              bool
+	// setupFailed: the query session's setup statement failed. Only the call
+	// goroutine writes it, in Prepare before Admit, and Cleanup reads it on
+	// the same goroutine, so it needs no lock.
+	setupFailed bool
 }
 
 func newWriteCanceler(owner *conn, connector driver.Connector, size int) *writeCanceler {
@@ -119,6 +123,12 @@ func (c *writeCall) Prepare(query *sql.Conn, setupSQL string) error {
 		return fail(err)
 	}
 	if _, err = query.ExecContext(c.ctx, setupSQL); err != nil {
+		c.setupFailed = true
+		if setupRefused(err) {
+			// The session check refused the session. The call was never
+			// admitted, so the guard has nothing to stop.
+			return sessionRefusal()
+		}
 		return fail(err)
 	}
 	if _, err = query.ExecContext(c.ctx, "START TRANSACTION"); err != nil {
@@ -164,7 +174,9 @@ func (c *writeCall) Cleanup(commit bool) cleanupResult {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupWait)
 		defer cancel()
-		if c.query != nil && c.queryBad {
+		// After a failed setup statement the query session has no open
+		// transaction and an unknown session state, so it gets no more SQL.
+		if c.query != nil && (c.queryBad || c.setupFailed) {
 			discard(c.query)
 			c.query.Close()
 		} else if c.query != nil {

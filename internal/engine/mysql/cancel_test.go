@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	gomysql "github.com/go-sql-driver/mysql"
 )
 
 func preparationScript(t *testing.T) *scriptConnector {
@@ -120,7 +123,99 @@ func TestWritePreparationFailure(t *testing.T) {
 			if owner.db.Stats().InUse != 0 {
 				t.Fatal("query leaked")
 			}
+			if failure == "setup" {
+				// The query session's setup statement failed, so it has no
+				// transaction to end and gets no more SQL.
+				for _, e := range s.snapshot() {
+					if e == "1:UNLOCK TABLES" || e == "1:ROLLBACK" {
+						t.Errorf("query session got %q after a failed setup statement: %v", e, s.snapshot())
+					}
+				}
+				if owner.db.Stats().OpenConnections != 0 {
+					t.Error("query session pooled after a failed setup statement")
+				}
+			}
 		})
+	}
+}
+
+// TestWritePreparationSessionRefusal runs three protected calls whose setup
+// statement fails with error 1231, the session check's rejection. Each call
+// returns the session refusal unchanged. The query session gets no SQL after
+// the setup statement and is closed. The control session is rolled back,
+// reset and returned to its pool, so all three calls share it, and no KILL is
+// sent.
+func TestWritePreparationSessionRefusal(t *testing.T) {
+	s := preparationScript(t)
+	base := s.handle
+	s.handle = func(ctx context.Context, id int, q string, a []driver.NamedValue) ([][]driver.Value, error) {
+		if q == "SET test_limits" {
+			return nil, &gomysql.MySQLError{Number: 1231, SQLState: [5]byte{'4', '2', '0', '0', '0'},
+				Message: "Variable 'time_zone' can't be set to the value of 'NULL'"}
+		}
+		return base(ctx, id, q, a)
+	}
+	owner := &conn{db: scriptDB(t, s)}
+	w := newWriteCanceler(owner, s, 1)
+	defer w.Close()
+	const calls = 3
+	for i := range calls {
+		call, err := w.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, err := owner.db.Conn(call.Context())
+		if err != nil {
+			call.Cleanup(false)
+			t.Fatal(err)
+		}
+		err = call.Prepare(sc, "SET test_limits")
+		r := call.Cleanup(false)
+		assertRefusal(t, err)
+		if strings.Contains(err.Error(), "could not prepare") || strings.Contains(err.Error(), "time_zone") {
+			t.Fatalf("call %d: refusal = %q", i+1, err)
+		}
+		if r.Err != nil || r.Committed {
+			t.Fatalf("call %d: cleanup = %+v", i+1, r)
+		}
+		if st := owner.db.Stats(); st.OpenConnections != 0 || st.InUse != 0 {
+			t.Fatalf("call %d: query pool %+v; want the query session closed", i+1, st)
+		}
+		if st := w.control.Stats(); st.OpenConnections != 1 || st.InUse != 0 || st.Idle != 1 {
+			t.Fatalf("call %d: control pool %+v; want one idle session", i+1, st)
+		}
+	}
+	events := s.snapshot()
+	s.mu.Lock()
+	opened := s.next
+	s.mu.Unlock()
+	if opened != calls+1 {
+		t.Fatalf("opened %d sessions, want %d query sessions and one control session: %v", opened, calls, events)
+	}
+	// Session 2 is the control session, created by the first call's Prepare
+	// after its query session (1). Later query sessions are 3 and 4.
+	const control = 2
+	var want []string
+	for _, query := range []int{1, 3, 4} {
+		want = append(want,
+			fmt.Sprintf("%d:START TRANSACTION", control),
+			fmt.Sprintf("%d:SET test_limits", query),
+			fmt.Sprintf("close:%d", query),
+			fmt.Sprintf("%d:ROLLBACK", control),
+			fmt.Sprintf("%d:SET @qh_released", control))
+	}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v; want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] && !(strings.HasSuffix(want[i], "SET @qh_released") && strings.HasPrefix(events[i], want[i])) {
+			t.Fatalf("event %d = %q; want %q\nevents: %v", i, events[i], want[i], events)
+		}
+	}
+	for _, e := range events {
+		if strings.Contains(e, "KILL") || e == fmt.Sprintf("close:%d", control) {
+			t.Fatalf("refused call sent %q: %v", e, events)
+		}
 	}
 }
 func TestWriteCloseDuringPreparation(t *testing.T) {

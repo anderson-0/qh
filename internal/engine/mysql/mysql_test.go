@@ -267,43 +267,61 @@ func TestEnginesRegistered(t *testing.T) {
 }
 
 func TestSessionStateDoesNotLeak(t *testing.T) {
-	dsn := startDB(t, "mysql:8.4")
-	ro, _ := specs(dsn)
-	ro.PoolSize = 1
-	c := openConn(t, ro)
-	ctx := context.Background()
-	opts := engine.QueryOpts{MaxRows: 10, ReadOnly: true, Timeout: 5 * time.Second}
+	for _, image := range []string{"mysql:8.0", "mysql:8.4", "mariadb:10.11", "mariadb:11.4"} {
+		t.Run(image, func(t *testing.T) {
+			dsn := startDB(t, image)
+			other, err := sql.Open("mysql", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			ro, rw := specs(dsn)
+			for _, spec := range []engine.ConnSpec{ro, rw} {
+				t.Run(string(spec.Mode), func(t *testing.T) {
+					spec.PoolSize = 1
+					c := openConn(t, spec)
+					ctx := context.Background()
+					opts := engine.QueryOpts{MaxRows: 10, ReadOnly: spec.Mode == engine.ModeRO, Timeout: 5 * time.Second}
+					lock := "qh_state_" + string(spec.Mode)
 
-	r, err := c.Query(ctx, "SELECT GET_LOCK('qh_leak', 0)", opts)
-	if err != nil || r.Rows[0][0].Text != "1" {
-		t.Fatalf("get_lock: %+v %v", r, err)
-	}
-	other, err := sql.Open("mysql", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	// The reset runs after the result returns; the next call on the single
-	// pooled connection waits for it.
-	if _, err := c.Query(ctx, "SELECT 1", opts); err != nil {
-		t.Fatal(err)
-	}
-	var free int
-	if err := other.QueryRowContext(ctx, "SELECT IS_FREE_LOCK('qh_leak')").Scan(&free); err != nil || free != 1 {
-		t.Fatalf("named lock leaked: free=%d err=%v", free, err)
-	}
+					r, err := c.Query(ctx, "SELECT GET_LOCK('"+lock+"', 0)", opts)
+					if err != nil || r.Rows[0][0].Text != "1" {
+						t.Fatalf("get_lock: %+v %v", r, err)
+					}
+					if _, err := c.Query(ctx, "SELECT 1", opts); err != nil {
+						t.Fatal(err)
+					}
+					// The call's session is closed instead of pooled. The server
+					// releases its locks when it processes the disconnect, which
+					// can come after the client has closed the socket, so poll.
+					deadline := time.Now().Add(10 * time.Second)
+					for {
+						var free int
+						err := other.QueryRowContext(ctx, "SELECT IS_FREE_LOCK(?)", lock).Scan(&free)
+						if err == nil && free == 1 {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("named lock still held after 10s: free=%d err=%v", free, err)
+						}
+						time.Sleep(50 * time.Millisecond)
+					}
 
-	capped := opts
-	capped.MaxRows = 2
-	if r, err := c.Query(ctx, "SELECT id FROM orders ORDER BY id", capped); err != nil || !r.Truncated {
-		t.Fatalf("capped: %+v %v", r, err)
-	}
-	cat, err := c.Introspect(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if orders := cat.Lookup("orders"); len(orders) != 1 || len(orders[0].Fields) != 5 {
-		t.Fatalf("sql_select_limit leaked into introspection: %+v", orders)
+					capped := opts
+					capped.MaxRows = 2
+					if r, err := c.Query(ctx, "SELECT id FROM orders ORDER BY id", capped); err != nil || !r.Truncated {
+						t.Fatalf("capped: %+v %v", r, err)
+					}
+					cat, err := c.Introspect(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if orders := cat.Lookup("orders"); len(orders) != 1 || len(orders[0].Fields) != 5 {
+						t.Fatalf("sql_select_limit leaked into introspection: %+v", orders)
+					}
+				})
+			}
+		})
 	}
 }
 

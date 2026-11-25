@@ -973,23 +973,31 @@ func initConnectSQL(mode string) string {
 	return "SET SESSION sql_mode = IF(SUBSTRING_INDEX(CURRENT_USER(), '@', 1) = '" + initUser + "', '" + mode + "', @@SESSION.sql_mode)"
 }
 
-// setInitConnect sets the global init_connect so that initUser's new
-// sessions run in mode, and restores the previous value when t ends.
-func (f *refusalFixture) setInitConnect(t *testing.T, mode string) {
+// sqlRunner runs statements: a *sql.DB or one *sql.Conn.
+type sqlRunner interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// setInitConnect sets the global init_connect through admin so that
+// initUser's new sessions run in mode. The previous value is restored when t
+// ends; the restore is registered first, so it runs even if the change fails
+// part-way.
+func setInitConnect(t *testing.T, admin sqlRunner, mode string) {
 	t.Helper()
 	ctx := context.Background()
 	var previous string
-	if err := f.observer.QueryRowContext(ctx, "SELECT @@GLOBAL.init_connect").Scan(&previous); err != nil {
+	if err := admin.QueryRowContext(ctx, "SELECT @@GLOBAL.init_connect").Scan(&previous); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.observer.ExecContext(ctx, "SET GLOBAL init_connect = ?", initConnectSQL(mode)); err != nil {
-		t.Fatalf("set init_connect: %v", err)
-	}
 	t.Cleanup(func() {
-		if _, err := f.observer.ExecContext(context.Background(), "SET GLOBAL init_connect = ?", previous); err != nil {
+		if _, err := admin.ExecContext(context.Background(), "SET GLOBAL init_connect = ?", previous); err != nil {
 			t.Errorf("restore init_connect: %v", err)
 		}
 	})
+	if _, err := admin.ExecContext(ctx, "SET GLOBAL init_connect = ?", initConnectSQL(mode)); err != nil {
+		t.Fatalf("set init_connect: %v", err)
+	}
 }
 
 // testRefusalSources sets each refused mode the server supports through each
@@ -1010,12 +1018,12 @@ func testRefusalSources(t *testing.T, f *refusalFixture) {
 	t.Run("init_connect", func(t *testing.T) {
 		for _, m := range modes {
 			t.Run(m, func(t *testing.T) {
-				f.setInitConnect(t, m)
+				setInitConnect(t, f.observer, m)
 				f.checkRefusedSource(t, f.initDSN)
 			})
 		}
 		// Accounts other than initUser keep a supported session.
-		f.setInitConnect(t, "ANSI_QUOTES")
+		setInitConnect(t, f.observer, "ANSI_QUOTES")
 		if _, p := openProbedConn(t, sessionSpec(f.dsn, engine.ModeRO, 1)); !supportedSession(p.mode, p.charset) {
 			t.Errorf("the application user's session is refused: sql_mode %q", p.mode)
 		}
@@ -1191,7 +1199,7 @@ func testNoUserSQL(t *testing.T, f *refusalFixture) {
 		})
 	}
 	t.Run("init_connect ANSI_QUOTES", func(t *testing.T) {
-		f.setInitConnect(t, "ANSI_QUOTES")
+		setInitConnect(t, f.observer, "ANSI_QUOTES")
 		for _, mode := range []engine.Mode{engine.ModeRO, engine.ModeRW} {
 			c, p := openProbedConn(t, sessionSpec(f.initDSN, mode, 1))
 			requireRefusedProbe(t, p)
@@ -1306,7 +1314,7 @@ func testExactError(t *testing.T, f *refusalFixture) {
 	}
 	t.Run("DSN ANSI_QUOTES", func(t *testing.T) { run(t, withParams(f.dsn, modeParam("ANSI_QUOTES"))) })
 	t.Run("init_connect ANSI_QUOTES", func(t *testing.T) {
-		f.setInitConnect(t, "ANSI_QUOTES")
+		setInitConnect(t, f.observer, "ANSI_QUOTES")
 		run(t, f.initDSN)
 	})
 }
@@ -1492,16 +1500,274 @@ func testCharsets(t *testing.T, f *refusalFixture) {
 }
 
 // testSessionRefusal runs the engine-level tests on one image. mariadb:10.6
-// runs only the sources.
+// runs only the sources and the mode change after Open.
 func testSessionRefusal(t *testing.T, image, dsn string, srv sessionServer) {
 	f := newRefusalFixture(t, image, dsn, srv)
 	t.Run("sources", func(t *testing.T) { testRefusalSources(t, f) })
-	if image == "mariadb:10.6" {
-		return
+	if image != "mariadb:10.6" {
+		t.Run("no user SQL", func(t *testing.T) { testNoUserSQL(t, f) })
+		t.Run("exact error", func(t *testing.T) { testExactError(t, f) })
+		t.Run("accepted modes", func(t *testing.T) { testAcceptedModes(t, f) })
+		t.Run("lexical edge cases", func(t *testing.T) { testLexicalEdgeCases(t, f) })
+		t.Run("character sets", func(t *testing.T) { testCharsets(t, f) })
 	}
-	t.Run("no user SQL", func(t *testing.T) { testNoUserSQL(t, f) })
-	t.Run("exact error", func(t *testing.T) { testExactError(t, f) })
-	t.Run("accepted modes", func(t *testing.T) { testAcceptedModes(t, f) })
-	t.Run("lexical edge cases", func(t *testing.T) { testLexicalEdgeCases(t, f) })
-	t.Run("character sets", func(t *testing.T) { testCharsets(t, f) })
+	t.Run("mode change after open", func(t *testing.T) { testModeChangeAfterOpen(t, f) })
+}
+
+// adminSession returns one observer session, opened now and closed when t
+// ends. The test's global changes and KILLs run on it: a session opened
+// while a refused mode is the server default would keep that mode.
+func (f *refusalFixture) adminSession(t *testing.T) *sql.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	a, err := f.observer.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close() })
+	return a
+}
+
+// userSessions returns the server connection IDs of user's sessions.
+func userSessions(t *testing.T, admin *sql.Conn, user string) []int64 {
+	t.Helper()
+	rows, err := admin.QueryContext(context.Background(),
+		"SELECT ID FROM information_schema.PROCESSLIST WHERE USER = ? AND ID <> CONNECTION_ID() ORDER BY ID", user)
+	if err != nil {
+		t.Fatalf("read the processlist: %v", err)
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+// killUserSessions kills every session of user and waits until the server
+// lists none. It returns the killed connection IDs.
+func killUserSessions(t *testing.T, admin *sql.Conn, user string) []int64 {
+	t.Helper()
+	ctx := context.Background()
+	ids := userSessions(t, admin, user)
+	for _, id := range ids {
+		// 1094: the session ended on its own meanwhile.
+		if _, err := admin.ExecContext(ctx, fmt.Sprintf("KILL %d", id)); err != nil && mysqlErrorNumber(err) != 1094 {
+			t.Fatalf("kill session %d: %v", id, err)
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		left := userSessions(t, admin, user)
+		if len(left) == 0 {
+			return ids
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sessions %v of the user are still listed after KILL", left)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// catalogShape is the catalog as text without row estimates, which the
+// server may update at any time. Column types pass through fieldType.
+func catalogShape(cat *engine.Catalog, fieldType func(string) string) string {
+	var b strings.Builder
+	for _, ns := range cat.Namespaces {
+		for _, o := range ns.Objects {
+			c := *o
+			c.RowEstimate = 0
+			c.Fields = slices.Clone(c.Fields)
+			for i := range c.Fields {
+				c.Fields[i].Type = fieldType(c.Fields[i].Type)
+			}
+			fmt.Fprintf(&b, "%s %+v\n", ns.Name, c)
+		}
+	}
+	return b.String()
+}
+
+// reportedType undoes the one known change in how a server reports column
+// types under a refused sql_mode: in ORACLE mode MariaDB reports a blob
+// column's COLUMN_TYPE as blob(65535). Every other type is kept as is.
+func reportedType(f flavor, sqlMode string) func(string) string {
+	return func(typ string) string {
+		if f == flavorMariaDB && sqlMode == "ORACLE" && typ == "blob(65535)" {
+			return "blob"
+		}
+		return typ
+	}
+}
+
+// sameType keeps every column type.
+func sameType(typ string) string { return typ }
+
+// testModeChangeAfterOpen opens a conn on a supported session, then makes
+// new sessions unsupported: by the server default sql_mode for the
+// application user, and by init_connect for initUser. The observer kills
+// the user's sessions, so none opened before the change remains. Every
+// later Query and Explain and Ping return the refusal, and the schema is
+// still read: introspection runs only qh's own SQL.
+//
+// The global settings are restored as each subtest ends, before any other
+// subtest runs. The observer's pooled sessions are not used while they are
+// changed, because one opened then would keep the refused mode.
+func testModeChangeAfterOpen(t *testing.T, f *refusalFixture) {
+	cfg, err := gomysql.ParseDSN(f.dsn)
+	if err != nil {
+		t.Fatal("parse the container's connection string")
+	}
+	type source struct {
+		name, dsn, user string
+		set             func(t *testing.T, admin *sql.Conn, mode string)
+	}
+	setGlobalMode := func(t *testing.T, admin *sql.Conn, mode string) {
+		ctx := context.Background()
+		var previous string
+		if err := admin.QueryRowContext(ctx, "SELECT @@GLOBAL.sql_mode").Scan(&previous); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := admin.ExecContext(context.Background(), "SET GLOBAL sql_mode = ?", previous); err != nil {
+				t.Errorf("restore the server default sql_mode: %v", err)
+			}
+		})
+		if _, err := admin.ExecContext(ctx, "SET GLOBAL sql_mode = ?", mode); err != nil {
+			t.Fatalf("set the server default sql_mode: %v", err)
+		}
+	}
+	sources := []source{
+		{name: "server default", dsn: f.dsn, user: cfg.User, set: setGlobalMode},
+		{name: "init_connect", dsn: f.initDSN, user: initUser, set: func(t *testing.T, admin *sql.Conn, mode string) { setInitConnect(t, admin, mode) }},
+	}
+	for _, src := range sources {
+		t.Run(src.name, func(t *testing.T) {
+			for _, m := range refusedModes(f.srv.flavor) {
+				t.Run(m, func(t *testing.T) {
+					for _, mode := range []engine.Mode{engine.ModeRO, engine.ModeRW} {
+						t.Run(string(mode), func(t *testing.T) {
+							checkModeChangeAfterOpen(t, f, sessionSpec(src.dsn, mode, 2), src.user, m, func(t *testing.T, admin *sql.Conn) { src.set(t, admin, m) })
+						})
+					}
+				})
+			}
+		})
+	}
+	// The global settings are back: the application user and initUser get a
+	// supported session again.
+	for _, dsn := range []string{f.dsn, f.initDSN} {
+		_, p := openProbedConn(t, sessionSpec(dsn, engine.ModeRO, 1))
+		if !supportedSession(p.mode, p.charset) {
+			t.Errorf("a new session after the test is unsupported: sql_mode %q", p.mode)
+		}
+	}
+}
+
+// checkModeChangeAfterOpen runs one mode change, to sqlMode, on a conn
+// opened before it.
+func checkModeChangeAfterOpen(t *testing.T, f *refusalFixture, s engine.ConnSpec, user, sqlMode string, change func(t *testing.T, admin *sql.Conn)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	admin := f.adminSession(t)
+	c := openConn(t, s).(*conn)
+	if v, err := c.Ping(ctx); err != nil || v == "" {
+		t.Fatalf("Ping before the change = %q, %v", v, err)
+	}
+	before, err := c.Introspect(ctx)
+	if err != nil {
+		t.Fatalf("schema before the change: %v", err)
+	}
+	if strings.Count(catalogShape(before, sameType), "\n") == 0 {
+		t.Fatal("the schema before the change is empty")
+	}
+	// The conn's idle sessions, all opened before the change. Holding two at
+	// once reads two different sessions; they go back to the pool after.
+	var pooled []int64
+	var held []*sql.Conn
+	for range s.PoolSize {
+		sc, err := c.db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, sc)
+		var id int64
+		if err := sc.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		pooled = append(pooled, id)
+	}
+	for _, sc := range held {
+		sc.Close()
+	}
+	listed := userSessions(t, admin, user)
+	for _, id := range pooled {
+		if !slices.Contains(listed, id) {
+			t.Fatalf("pooled session %d is not listed for the user (%v)", id, listed)
+		}
+	}
+
+	change(t, admin)
+	// A call may still take a session opened before the change. It is judged
+	// by that session's own mode: it succeeds on such a session and is
+	// refused on a new one.
+	var consumed int64
+	r, err := c.Query(ctx, "SELECT CONNECTION_ID() AS id, @@SESSION.sql_mode AS m", callOpts)
+	if err != nil {
+		if m := refusalMismatch(err); m != "" {
+			t.Errorf("call before the kill: %s", m)
+		}
+	} else {
+		if len(r.Rows) != 1 {
+			t.Fatalf("call before the kill returned %d rows", len(r.Rows))
+		}
+		consumed, err = strconv.ParseInt(r.Rows[0][0].Text, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := r.Rows[0][1].Text; !slices.Contains(listed, consumed) || !supportedSession(mode, "utf8mb4") {
+			t.Errorf("call before the kill succeeded on session %d with sql_mode %q; want one listed before the change (%v) in a supported mode", consumed, mode, listed)
+		}
+	}
+	killed := killUserSessions(t, admin, user)
+	for _, id := range pooled {
+		if id != consumed && !slices.Contains(killed, id) {
+			t.Errorf("pooled session %d from before the change was not killed (killed %v)", id, killed)
+		}
+	}
+
+	for _, call := range sessionCalls(c.readOnly) {
+		r, err := call.run(c, newMarker(t))
+		if m := refusalMismatch(err); m != "" {
+			t.Errorf("%s after the change: %s (result %v)", call.name, m, r != nil)
+		}
+	}
+	v, err := c.Ping(ctx)
+	if m := refusalMismatch(err); m != "" || v != "" {
+		t.Errorf("Ping after the change = %q: %s", v, m)
+	}
+	after, err := c.Introspect(ctx)
+	if err != nil {
+		t.Fatalf("schema after the change: %v", err)
+	}
+	if a, b := catalogShape(after, reportedType(f.srv.flavor, sqlMode)), catalogShape(before, sameType); a != b {
+		t.Errorf("the schema changed with the mode:\nbefore:\n%s\nafter:\n%s", b, a)
+	}
+	// The session now in the conn's pool is not one from before the change:
+	// it was neither killed nor listed then, and it runs in the refused mode.
+	var id int64
+	var mode, charset string
+	if err := c.db.QueryRowContext(ctx, "SELECT CONNECTION_ID(), @@SESSION.sql_mode, @@SESSION.character_set_client").Scan(&id, &mode, &charset); err != nil {
+		t.Fatalf("read the pooled session: %v", err)
+	}
+	if slices.Contains(killed, id) || slices.Contains(listed, id) || supportedSession(mode, charset) {
+		t.Errorf("pooled session %d (listed before %v, killed %v) has sql_mode %q; want a session from after the change in the refused mode", id, listed, killed, mode)
+	}
 }

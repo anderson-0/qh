@@ -230,15 +230,27 @@ func (c *conn) resetSQL() string {
 		" = DEFAULT, autocommit = DEFAULT, " + c.readOnlyVar() + " = DEFAULT"
 }
 
+// acquire reserves a session for one call. Call sessions are not pooled, so
+// it usually connects a new one. Its errors are mapped as follows, in this
+// order:
+//  1. The caller's context is done: canceled or timed out, from ctx.Err()
+//     alone, so no connect error text reaches the caller.
+//  2. The slot wait expired: database/sql returns the bare context error
+//     then. It is compared directly, because a dial timeout also matches
+//     errors.Is(err, context.DeadlineExceeded) and is a connection failure.
+//  3. Anything else goes through acquireErr.
 func (c *conn) acquire(ctx context.Context) (*sql.Conn, error) {
 	actx, cancel := context.WithTimeout(ctx, slotWait)
 	defer cancel()
 	sc, err := c.db.Conn(actx)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() != nil {
+			return nil, classify(ctx, ctx.Err())
+		}
+		if err == context.DeadlineExceeded && actx.Err() != nil {
 			return nil, qerr.New(qerr.Busy, "all connections to this database are in use").WithHint("Retry shortly")
 		}
-		return nil, classify(ctx, err)
+		return nil, acquireErr(err)
 	}
 	return sc, nil
 }
@@ -246,25 +258,34 @@ func (c *conn) acquire(ctx context.Context) (*sql.Conn, error) {
 // discard closes sc instead of returning it to the pool.
 func discard(sc *sql.Conn) { _ = sc.Raw(func(any) error { return driver.ErrBadConn }) }
 
-// finish ends the transaction and resets session state so the pooled
-// connection carries nothing into the next call. Contract: a failure of
-// UNLOCK TABLES, COMMIT or ROLLBACK is returned and discards the connection.
-// A failure of the reset statement discards the connection too, but is
-// returned only when commit is false: after a successful COMMIT the write
-// has happened, so reporting an error would make an agent retry it.
+// dispose closes a call session instead of returning it to the pool. read
+// and exec defer it right after acquire, so it runs on every exit path after
+// the path's last statement. Both steps are idempotent: Raw on a closed
+// sql.Conn does nothing, and a second Close only reports that the conn is
+// done. database/sql ignores the driver's Close error here, so disposal
+// never changes a call's result.
+func dispose(sc *sql.Conn) {
+	discard(sc)
+	_ = sc.Close()
+}
+
+// finish ends the call session's transaction (see endTransaction). It
+// returns the failure of UNLOCK TABLES, COMMIT or ROLLBACK; after a
+// successful COMMIT it returns nil. The session gets no reset, because the
+// caller closes it.
 func (c *conn) finish(sc *sql.Conn, commit, rw bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupWait)
 	defer cancel()
-	r := c.finishContext(ctx, sc, commit, rw)
+	r := c.endTransaction(ctx, sc, commit, rw)
 	if r.Committed {
 		return nil
 	}
 	return r.Err
 }
 
-// finishContext records the transaction acknowledgement independently of reset.
-// A reset failure cannot erase a successful commit or rollback.
-func (c *conn) finishContext(ctx context.Context, sc *sql.Conn, commit, rw bool) cleanupResult {
+// endTransaction sends UNLOCK TABLES (when rw), then COMMIT or ROLLBACK, and
+// records which one the server acknowledged. A failure discards sc.
+func (c *conn) endTransaction(ctx context.Context, sc *sql.Conn, commit, rw bool) cleanupResult {
 	r := cleanupResult{}
 	fail := func(err error) cleanupResult { discard(sc); r.Err = err; return r }
 	if rw {
@@ -280,8 +301,22 @@ func (c *conn) finishContext(ctx context.Context, sc *sql.Conn, commit, rw bool)
 		return fail(err)
 	}
 	r.Committed, r.RolledBack = commit, !commit
+	return r
+}
+
+// finishContext ends the transaction and then resets session state, for a
+// control session of the write canceller, which goes back to its pool. It
+// records the transaction acknowledgement independently of the reset: a
+// reset failure cannot erase a successful commit or rollback. A failure of
+// either step discards sc.
+func (c *conn) finishContext(ctx context.Context, sc *sql.Conn, commit, rw bool) cleanupResult {
+	r := c.endTransaction(ctx, sc, commit, rw)
+	if r.Err != nil {
+		return r
+	}
 	if _, err := sc.ExecContext(ctx, c.resetSQL()); err != nil {
-		return fail(err)
+		discard(sc)
+		r.Err = err
 	}
 	return r
 }
@@ -306,9 +341,8 @@ func callLimits(o engine.QueryOpts) (time.Duration, int) {
 }
 
 // read runs a statement that only reads in two round trips: the session
-// setup (read-only, autocommit) and the statement. The reset runs after the
-// result is returned, and the connection goes back to the pool only once it
-// has succeeded.
+// setup (read-only, autocommit) and the statement. The session is closed
+// after the call instead of going back to the pool.
 func (c *conn) read(ctx context.Context, q string, o engine.QueryOpts) (*engine.Result, error) {
 	start := time.Now()
 	timeout, limit := callLimits(o)
@@ -319,9 +353,8 @@ func (c *conn) read(ctx context.Context, q string, o engine.QueryOpts) (*engine.
 	if err != nil {
 		return nil, err
 	}
+	defer dispose(sc)
 	if _, err := sc.ExecContext(ctx, c.setupSQL(limit+1, timeout, true)); err != nil {
-		discard(sc)
-		sc.Close()
 		return nil, setupErr(ctx, err)
 	}
 	qctx, qcancel := context.WithCancel(ctx)
@@ -329,15 +362,12 @@ func (c *conn) read(ctx context.Context, q string, o engine.QueryOpts) (*engine.
 	res, killed, err := collect(qctx, qcancel, sc, q, limit, true)
 	if killed {
 		// The driver closed the connection when the query was cancelled.
-		discard(sc)
-		sc.Close()
 		res.Duration = time.Since(start)
 		return res, nil
 	}
 	if err == nil && len(res.Columns) == 0 {
 		err = sc.QueryRowContext(ctx, "SELECT ROW_COUNT()").Scan(&res.RowsAffected)
 	}
-	go c.release(sc)
 	if err != nil {
 		return nil, classify(ctx, err)
 	}
@@ -345,19 +375,10 @@ func (c *conn) read(ctx context.Context, q string, o engine.QueryOpts) (*engine.
 	return res, nil
 }
 
-// release resets sc's session and returns it to the pool, or discards it
-// when the reset fails.
-func (c *conn) release(sc *sql.Conn) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := sc.ExecContext(ctx, c.resetSQL()); err != nil {
-		discard(sc)
-	}
-	sc.Close()
-}
-
 // exec is run with a choice of how the transaction ends: commit false always
-// rolls back (used to explain a write without applying anything).
+// rolls back (used to explain a write without applying anything). The
+// session is closed after the transaction ends instead of going back to the
+// pool.
 func (c *conn) exec(ctx context.Context, q string, o engine.QueryOpts, access sqlx.Access, commit bool) (*engine.Result, error) {
 	if c.flavor == flavorMySQL && commit {
 		return c.execProtected(ctx, q, o, access)
@@ -371,25 +392,18 @@ func (c *conn) exec(ctx context.Context, q string, o engine.QueryOpts, access sq
 	if err != nil {
 		return nil, err
 	}
-	defer sc.Close()
+	// dispose closes sc, so no separate deferred Close: a Close deferred
+	// after it would run first and return the used session to the pool.
+	defer dispose(sc)
 	if _, err := sc.ExecContext(ctx, c.setupSQL(limit+1, timeout, false)); err != nil {
-		discard(sc)
 		return nil, setupErr(ctx, err)
 	}
 	if _, err := sc.ExecContext(ctx, "START TRANSACTION"); err != nil {
 		c.finish(sc, false, true)
 		return nil, classify(ctx, err)
 	}
-	// Statements on a read-write connection can leave session state that the
-	// reset cannot clear (CREATE TEMPORARY TABLE, HANDLER ... OPEN, CALL
-	// changing sql_mode, LOCK INSTANCE FOR BACKUP), even when they fail
-	// part-way. Never pool the connection after one.
-	dirty := access != sqlx.Read
 	fail := func(err error) (*engine.Result, error) {
 		c.finish(sc, false, true)
-		if dirty {
-			discard(sc)
-		}
 		return nil, classify(ctx, err)
 	}
 	qctx, qcancel := context.WithCancel(ctx)
@@ -398,7 +412,6 @@ func (c *conn) exec(ctx context.Context, q string, o engine.QueryOpts, access sq
 	if killed {
 		// The driver closed the connection when the query was cancelled; the
 		// server rolls back the transaction.
-		discard(sc)
 		res.Duration = time.Since(start)
 		return res, nil
 	}
@@ -411,13 +424,7 @@ func (c *conn) exec(ctx context.Context, q string, o engine.QueryOpts, access sq
 		}
 	}
 	if err := c.finish(sc, commit, true); err != nil {
-		if dirty {
-			discard(sc)
-		}
 		return nil, classify(ctx, err)
-	}
-	if dirty {
-		discard(sc)
 	}
 	res.Duration = time.Since(start)
 	return res, nil
@@ -502,7 +509,9 @@ func collectWithStop(ctx context.Context, onCap func(), sc *sql.Conn, q string, 
 }
 
 // execProtected preserves the query session while the guard attempts server-side
-// interruption. Every return path releases registration and both reservations.
+// interruption. Every return path releases registration and both reservations;
+// Cleanup closes the query session and returns the control session to its
+// pool unless it went bad.
 func (c *conn) execProtected(ctx context.Context, q string, o engine.QueryOpts, access sqlx.Access) (*engine.Result, error) {
 	start := time.Now()
 	timeout, limit := callLimits(o)
@@ -517,7 +526,6 @@ func (c *conn) execProtected(ctx context.Context, q string, o engine.QueryOpts, 
 	if err != nil {
 		return nil, err
 	}
-	call.discardAfter = access != sqlx.Read
 	if err = call.Prepare(sc, c.setupSQL(limit+1, timeout, false)); err != nil {
 		return nil, err
 	}

@@ -111,6 +111,31 @@ func connectErr(err error) error {
 	return qerr.Wrap(qerr.ConnectionFailed, "cannot reach the database: "+err.Error(), err)
 }
 
+// connectionLimit reports whether err is the server refusing a new session
+// because of a connection limit: too many connections (1040) or the
+// account's max_user_connections (1203). Both usually clear quickly.
+func connectionLimit(err error) bool {
+	var me *gomysql.MySQLError
+	return errors.As(err, &me) && (me.Number == 1040 || me.Number == 1203)
+}
+
+// connectionLimitErr is the busy error for connectionLimit. It carries no
+// server text.
+func connectionLimitErr() *qerr.Error {
+	return qerr.New(qerr.Busy, "the database refused a new connection because it has too many").
+		WithHint("Retry shortly")
+}
+
+// acquireErr maps a failure to connect a new session inside a call. A
+// connection limit is busy; anything else, including a network timeout, is
+// a connection failure, mapped as at Open.
+func acquireErr(err error) error {
+	if connectionLimit(err) {
+		return connectionLimitErr()
+	}
+	return connectErr(err)
+}
+
 // Internal cleanup/control errors remain causes only. The original request and
 // explicit guard reason determine the agent category, never driverCtx.Err().
 func interruptionError(ctx context.Context, stop stopOutcome, cleanup cleanupResult, statementErr error) error {

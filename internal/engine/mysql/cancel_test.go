@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,9 @@ import (
 	gomysql "github.com/go-sql-driver/mysql"
 )
 
+// preparationScript accepts the protected path's statements. SET
+// @qh_released is the control session's reset; query sessions are closed
+// instead of reset.
 func preparationScript(t *testing.T) *scriptConnector {
 	t.Helper()
 	return &scriptConnector{handle: func(_ context.Context, id int, q string, a []driver.NamedValue) ([][]driver.Value, error) {
@@ -71,7 +75,7 @@ func TestWriteControlPreparation(t *testing.T) {
 		t.Fatalf("opened %d sessions, want exactly two", opened)
 	}
 	events := s.snapshot()
-	if len(events) != 10 || !strings.HasPrefix(events[0], "2:START TRANSACTION") || !strings.HasPrefix(events[1], "1:SET test_limits") || !strings.HasPrefix(events[2], "1:START TRANSACTION") || !strings.Contains(events[3], "1:SELECT /* qh_cancel_") || !strings.HasPrefix(events[4], "2:SELECT @@server_uuid, IS_USED_LOCK") || events[5] != "1:UNLOCK TABLES" || events[6] != "1:ROLLBACK" || !strings.HasPrefix(events[7], "1:SET @qh_released") || events[8] != "2:ROLLBACK" || !strings.HasPrefix(events[9], "2:SET @qh_released") {
+	if len(events) != 10 || !strings.HasPrefix(events[0], "2:START TRANSACTION") || !strings.HasPrefix(events[1], "1:SET test_limits") || !strings.HasPrefix(events[2], "1:START TRANSACTION") || !strings.Contains(events[3], "1:SELECT /* qh_cancel_") || !strings.HasPrefix(events[4], "2:SELECT @@server_uuid, IS_USED_LOCK") || events[5] != "1:UNLOCK TABLES" || events[6] != "1:ROLLBACK" || events[7] != "close:1" || events[8] != "2:ROLLBACK" || !strings.HasPrefix(events[9], "2:SET @qh_released") {
 		t.Fatalf("unexpected session/order: %v", events)
 	}
 	for _, e := range s.snapshot() {
@@ -297,11 +301,22 @@ func TestWriteFinishAcknowledgement(t *testing.T) {
 			if owner.db.Stats().OpenConnections != 0 {
 				t.Fatal("uncertain reset pooled")
 			}
+			// finish ends a call session's transaction and sends no reset.
+			s.closeErr = func(int) error { return errors.New("close failed") }
+			before := len(s.snapshot())
 			sc, _ = owner.db.Conn(context.Background())
 			err := owner.finish(sc, commit, true)
-			sc.Close()
-			if (err == nil) != commit {
-				t.Fatalf("legacy result: %v", err)
+			dispose(sc)
+			if err != nil {
+				t.Fatalf("finish = %v", err)
+			}
+			end := map[bool]string{false: "ROLLBACK", true: "COMMIT"}[commit]
+			want := []string{"2:UNLOCK TABLES", "2:" + end, "close:2"}
+			if got := s.snapshot()[before:]; !slices.Equal(got, want) {
+				t.Fatalf("call session events = %v; want %v", got, want)
+			}
+			if owner.db.Stats().OpenConnections != 0 {
+				t.Fatal("call session pooled")
 			}
 		})
 	}

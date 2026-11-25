@@ -341,6 +341,7 @@ func TestCallSessionsOnServers(t *testing.T) {
 			t.Run("saturation", s.testSaturation)
 			t.Run("shutdown", s.testShutdown)
 			t.Run("pooled", s.testPooled)
+			t.Run("session_state", s.testSessionState)
 		})
 	}
 }
@@ -888,4 +889,57 @@ func (s *callServer) testPooled(t *testing.T) {
 				calls, len(control), dials, size, calls)
 		}
 	})
+}
+
+// testSessionState: a named lock taken by one call is released, and the
+// row cap of one call does not reach introspection, on read-only and
+// read-write connections.
+func (s *callServer) testSessionState(t *testing.T) {
+	other := openObserver(t, s.dsn)
+	ro, rw := specs(s.dsn)
+	for _, spec := range []engine.ConnSpec{ro, rw} {
+		t.Run(string(spec.Mode), func(t *testing.T) {
+			spec.PoolSize = 1
+			c := openConn(t, spec)
+			ctx := context.Background()
+			opts := engine.QueryOpts{MaxRows: 10, ReadOnly: spec.Mode == engine.ModeRO, Timeout: 5 * time.Second}
+			lock := "qh_state_" + string(spec.Mode)
+
+			r, err := c.Query(ctx, "SELECT GET_LOCK('"+lock+"', 0)", opts)
+			if err != nil || r.Rows[0][0].Text != "1" {
+				t.Fatalf("get_lock: %+v %v", r, err)
+			}
+			if _, err := c.Query(ctx, "SELECT 1", opts); err != nil {
+				t.Fatal(err)
+			}
+			// The call's session is closed instead of pooled. The server
+			// releases its locks when it processes the disconnect, which
+			// can come after the client has closed the socket, so poll.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				var free int
+				err := other.QueryRowContext(ctx, "SELECT IS_FREE_LOCK(?)", lock).Scan(&free)
+				if err == nil && free == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("named lock still held after 10s: free=%d err=%v", free, err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+
+			capped := opts
+			capped.MaxRows = 2
+			if r, err := c.Query(ctx, "SELECT id FROM orders ORDER BY id", capped); err != nil || !r.Truncated {
+				t.Fatalf("capped: %+v %v", r, err)
+			}
+			cat, err := c.Introspect(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if orders := cat.Lookup("orders"); len(orders) != 1 || len(orders[0].Fields) != 5 {
+				t.Fatalf("sql_select_limit leaked into introspection: %+v", orders)
+			}
+		})
+	}
 }

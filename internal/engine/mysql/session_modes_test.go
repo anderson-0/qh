@@ -1336,7 +1336,7 @@ func testAcceptedModes(t *testing.T, f *refusalFixture) {
 
 // lexicalCases are statements whose strings, quoted identifiers and comments
 // end where qh's lexer says they do under every accepted mode. Some are
-// reads; the others hide a second statement or a write and are refused.
+// reads; the others contain a second statement or a write and are refused.
 var lexicalCases = []string{
 	"SELECT 1 AS `a``b`",
 	"SELECT `#` FROM (SELECT 1 AS `#`) AS t",

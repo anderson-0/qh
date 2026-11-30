@@ -96,7 +96,7 @@ make build
 gh pr list
 ```
 
-The full suite needs Docker. The current CI runs vet, `go test -race ./...`, a CGO-disabled build, and native secret-publication race tests on Linux/macOS/Windows. Go tests may use cache unless `-count=1` is requested; distinguish cached checks from fresh measurements. No new paid benchmark or release is part of this handoff.
+The full suite needs Docker. The current CI runs vet, `go test -race -timeout 30m ./...`, a CGO-disabled build, and native secret-publication race tests on Linux/macOS/Windows. Go tests may use cache unless `-count=1` is requested; distinguish cached checks from fresh measurements. No new paid benchmark or release is part of this handoff.
 
 Suggested skills: spec/design and implementation planning, scoped implementation, independent review, and verification. Keep specs/plans private and uncommitted. Apply direct user instructions over any skill that requests TDD, test-first work, or committing `superpowers/` artifacts.
 
@@ -182,7 +182,7 @@ For further profiling, keep using the method that worked for Postgres:
 
 ## Quality bar the user expects
 
-- Use spec-driven development only. Do not use TDD or test-first red-green-refactor. `go vet` and `gofmt` must be clean. The full `go test ./...`, with Docker, passes before a PR. Never commit contents of any `superpowers/` directory.
+- Use spec-driven development only. Do not use TDD or test-first red-green-refactor. `go vet` and `gofmt` must be clean. The full suite (`make test`, which is `go test -timeout 30m ./...`), with Docker, passes before a PR. Never commit contents of any `superpowers/` directory.
 - Errors redact connection secrets of any length. Give synthetic test secrets a character outside base64, such as `!`, so they cannot match fixed error text or random fingerprints. A secret like `p` would hide every `p`. Failure messages must never print a secret.
 - Claims in docs and PR bodies are measured, not estimated, and caveats are stated. For example, the report says Toolbox's cold-schema figure excludes connecting, because Toolbox connects at startup.
 - One PR per piece of work. Ask before merging, tagging or releasing.

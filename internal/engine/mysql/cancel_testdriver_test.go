@@ -19,6 +19,9 @@ type scriptConnector struct {
 	events     []string
 	handle     func(context.Context, int, string, []driver.NamedValue) ([][]driver.Value, error)
 	connect    func(context.Context) error
+	// closeErr, when set, is what scriptConn.Close returns for session id.
+	// The close event is recorded either way.
+	closeErr func(id int) error
 }
 
 func (s *scriptConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -53,6 +56,9 @@ func (c *scriptConn) Close() error {
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
 	c.s.events = append(c.s.events, fmt.Sprintf("close:%d", c.id))
+	if c.s.closeErr != nil {
+		return c.s.closeErr(c.id)
+	}
 	return nil
 }
 func (c *scriptConn) run(ctx context.Context, q string, args []driver.NamedValue) ([][]driver.Value, error) {

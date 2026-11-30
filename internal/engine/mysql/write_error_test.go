@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -98,6 +99,40 @@ func TestWriteCommitSurvivesCleanupFailure(t *testing.T) {
 	}
 	if call.owner.owner.db.Stats().OpenConnections != 0 || call.owner.control.Stats().OpenConnections != 0 {
 		t.Fatal("reset failure pooled")
+	}
+}
+
+// TestWriteCommitSurvivesQueryCloseFailure fails the query session's Close
+// after the server acknowledged COMMIT. The commit stands with no error, the
+// query session is closed and the control session is reset and pooled.
+func TestWriteCommitSurvivesQueryCloseFailure(t *testing.T) {
+	call, s := guardFixture(t, context.Background(), func(context.Context, string) ([][]driver.Value, error) { return nil, nil })
+	s.closeErr = func(id int) error {
+		if id == 1 {
+			return errors.New("close failed")
+		}
+		return nil
+	}
+	if _, err := call.Admit(); err != nil {
+		t.Fatal(err)
+	}
+	out := call.Complete(nil)
+	if !call.CommitAllowed() {
+		t.Fatal("normal commit denied")
+	}
+	r := call.Cleanup(true)
+	if !r.Committed || r.Err != nil || interruptionError(context.Background(), out, r, nil) != nil {
+		t.Fatalf("commit outcome=%+v", r)
+	}
+	events := s.snapshot()
+	if i := slices.Index(events, "close:1"); i < 1 || events[i-1] != "1:COMMIT" {
+		t.Fatalf("query session not closed right after COMMIT: %v", events)
+	}
+	if call.owner.owner.db.Stats().OpenConnections != 0 {
+		t.Fatal("query session pooled")
+	}
+	if st := call.owner.control.Stats(); st.OpenConnections != 1 || st.Idle != 1 {
+		t.Fatalf("control pool %+v; want one idle session", st)
 	}
 }
 

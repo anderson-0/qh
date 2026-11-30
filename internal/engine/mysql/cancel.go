@@ -56,7 +56,10 @@ type writeCall struct {
 	mainDone, guardDone       chan struct{}
 	capRequest                chan struct{}
 	queryBad, controlBad      bool
-	discardAfter              bool
+	// setupFailed: the query session's setup statement failed. Only the call
+	// goroutine writes it, in Prepare before Admit, and Cleanup reads it on
+	// the same goroutine, so it needs no lock.
+	setupFailed bool
 }
 
 func newWriteCanceler(owner *conn, connector driver.Connector, size int) *writeCanceler {
@@ -113,12 +116,23 @@ func (c *writeCall) Prepare(query *sql.Conn, setupSQL string) error {
 	}
 	var err error
 	if c.control, err = c.owner.control.Conn(c.ctx); err != nil {
+		// A connection limit on the control connect is busy, as in acquire,
+		// unless the call's context is done.
+		if c.ctx.Err() == nil && connectionLimit(err) {
+			return connectionLimitErr()
+		}
 		return fail(err)
 	}
 	if _, err = c.control.ExecContext(c.ctx, "START TRANSACTION"); err != nil {
 		return fail(err)
 	}
 	if _, err = query.ExecContext(c.ctx, setupSQL); err != nil {
+		c.setupFailed = true
+		if setupRefused(err) {
+			// The session check refused the session. The call was never
+			// admitted, so the guard has nothing to stop.
+			return sessionRefusal()
+		}
 		return fail(err)
 	}
 	if _, err = query.ExecContext(c.ctx, "START TRANSACTION"); err != nil {
@@ -164,15 +178,18 @@ func (c *writeCall) Cleanup(commit bool) cleanupResult {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupWait)
 		defer cancel()
-		if c.query != nil && c.queryBad {
-			discard(c.query)
-			c.query.Close()
-		} else if c.query != nil {
-			c.cleanupResult = c.owner.owner.finishContext(ctx, c.query, commit, true)
-			if c.discardAfter {
-				discard(c.query)
+		// The query session is closed, never pooled. Complete has returned
+		// above, so the guard has exited: it sends nothing more, and any KILL
+		// it sent has been answered or its control session dropped. The
+		// transaction then ends before the session is closed, so a COMMIT or
+		// ROLLBACK response is never lost to the disconnect. A session marked
+		// bad, or one whose setup statement failed (no open transaction,
+		// unknown state), gets no more SQL.
+		if c.query != nil {
+			if !c.queryBad && !c.setupFailed {
+				c.cleanupResult = c.owner.owner.endTransaction(ctx, c.query, commit, true)
 			}
-			c.query.Close()
+			dispose(c.query)
 		}
 		if c.control != nil {
 			r := c.owner.owner.finishContext(ctx, c.control, false, false)

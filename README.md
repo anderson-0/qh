@@ -237,7 +237,7 @@ qh serve --http :8765 --allow-cidr 10.0.0.0/8
 - **Store contents.** qh creates its tables in a `qh` schema on first start. Instances starting together apply each migration once and create one admin key; only the instance that created it prints it (set `QH_BOOTSTRAP_ADMIN_KEY` the same on every instance to choose the key yourself).
 - **Changes are shared.** A connection, key or workspace changed through any instance applies to all of them on the next call. A key revoked on one is refused by all at once. A schema change made through one instance (a write or DDL statement sent to `query`, a connection change, `refresh`, or deleting a workspace) drops the cached schema everywhere. DDL run directly against the database still waits for the cache to expire.
 - **No stickiness needed.** MCP over HTTP is stateless, so the load balancer needs no stickiness.
-- **Limits are per instance.** That covers the per-key concurrency limit, each connection's `pool_size` (so a database sees up to instances × `pool_size` connections), and the total connection cap. Size them for the instance count.
+- **Limits are per instance.** That covers the per-key concurrency limit, each connection's `pool_size` (so a database sees up to instances × `pool_size` connections, twice that for MySQL read-write connections), and the total connection cap. Size them for the instance count.
 - **Query-log times come from each instance's clock.** Keep clocks in sync.
 - **The store's URL must contain everything except the password.** Server mode clears `PG*` variables at startup, so host, port, database, user and TLS settings all go in the URL; the password may come from `QH_STORE_PASSWORD_FILE` instead.
 - **The master key comes from `QH_MASTER_KEY` only.** With a shared store, qh never reads or creates `master.key` in the data directory: a key file on one host could seal data under a key the other instances lack. Every command that opens the store (`serve`, `mcp`, `conn`, `query`, `masterkey rotate`, and the rest) fails without `QH_MASTER_KEY` when `--store` or `QH_STORE_DSN` is set.
@@ -377,6 +377,11 @@ qh --key "$ADMIN" --workspace team key create --scopes query,manage   # admin ke
 - The CLI refuses to send a key over plain `http://` to another machine.
 - Prefer `QH_KEY` to `--key`: command-line arguments are visible to other users of the machine and saved in shell history.
 - `mcp`, `serve` and `masterkey` always run locally.
+
+## MySQL and MariaDB
+
+- **SQL mode and character set.** qh refuses MySQL and MariaDB sessions whose `sql_mode` changes how SQL is quoted: `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`, modes that include them such as `ANSI`, and modes qh does not recognize. It also refuses sessions whose client character set is not `utf8mb4`, `utf8mb3`, `latin1` or `ascii`. Set a supported `sql_mode` in the connection string to override a server default.
+- **Connections.** Each MySQL and MariaDB `query` call uses a new database session, closed afterwards. Each call pays for one connection and authentication, which costs more over TLS, slow authentication or long distances. With several concurrent calls, throughput is lower than with reused sessions. MySQL read-write calls can use up to twice `pool_size` connections. Server limits such as `max_user_connections` and `MAX_CONNECTIONS_PER_HOUR` count these connections.
 
 ## MongoDB
 

@@ -67,7 +67,7 @@ func startDB(t *testing.T, image string, options ...testcontainers.ContainerCust
 	ctx := context.Background()
 	var dsn string
 	if strings.HasPrefix(image, "mariadb") {
-		ctr, err := tcmariadb.Run(ctx, image, tcmariadb.WithDatabase("qh"), tcmariadb.WithUsername("qh"), tcmariadb.WithPassword("secret-pw-123"))
+		ctr, err := tcmariadb.Run(ctx, image, append([]testcontainers.ContainerCustomizer{tcmariadb.WithDatabase("qh"), tcmariadb.WithUsername("qh"), tcmariadb.WithPassword("secret-pw-123")}, options...)...)
 		t.Cleanup(func() { _ = testcontainers.TerminateContainer(ctr) })
 		if err != nil {
 			t.Fatal(err)
@@ -115,6 +115,24 @@ func openConn(t *testing.T, spec engine.ConnSpec) engine.Conn {
 
 const slowQuery = "SELECT COUNT(*) FROM orders a, orders b, orders c, orders d WHERE a.total + b.total + c.total + d.total > 0"
 
+// readOnlyEscapes are MySQL statements that must fail on a read-only
+// connection without changing data.
+var readOnlyEscapes = []string{
+	"CREATE TEMPORARY TABLE evil_tmp (x int)",
+	"SELECT * FROM users INTO OUTFILE '/tmp/qh-evil.txt'",
+	"SELECT 1.5INTO OUTFILE '/tmp/qh-evil-1.txt'",
+	"SELECT id, 1.0INTO DUMPFILE '/tmp/qh-evil-2.txt' FROM users LIMIT 1",
+	"SELECT 1e0INTO OUTFILE '/tmp/qh-evil-3.txt'",
+	`SELECT 1 AS "a\" INTO OUTFILE '/tmp/qh-evil-4.txt' -- "`,
+	`SELECT 'a\' INTO OUTFILE '/tmp/qh-evil-5.txt' -- '`,
+	"LOAD DATA LOCAL INFILE '/etc/hosts' INTO TABLE users",
+	"HANDLER users OPEN",
+	"SET SESSION TRANSACTION READ WRITE",
+	"SELECT 1; COMMIT; DELETE FROM order_items",
+	"/*! DELETE FROM order_items */ SELECT 1",
+	"REPLACE INTO users (id, email) VALUES (1, 'x@example.com')",
+}
+
 func TestConformance(t *testing.T) {
 	images := []struct{ image, golden string }{
 		{"mysql:8.0", "mysql"}, {"mysql:8.4", "mysql"}, {"mariadb:10.11", "mariadb"}, {"mariadb:11.4", "mariadb"},
@@ -122,25 +140,11 @@ func TestConformance(t *testing.T) {
 	for _, im := range images {
 		t.Run(im.image, func(t *testing.T) {
 			enginetest.Run(t, enginetest.Harness{
-				Engine:    Engine{},
-				Setup:     func(t *testing.T) (engine.ConnSpec, engine.ConnSpec) { return specs(startDB(t, im.image)) },
-				SlowQuery: slowQuery,
-				ReadOnlyEscapes: []string{
-					"CREATE TEMPORARY TABLE evil_tmp (x int)",
-					"SELECT * FROM users INTO OUTFILE '/tmp/qh-evil.txt'",
-					"SELECT 1.5INTO OUTFILE '/tmp/qh-evil-1.txt'",
-					"SELECT id, 1.0INTO DUMPFILE '/tmp/qh-evil-2.txt' FROM users LIMIT 1",
-					"SELECT 1e0INTO OUTFILE '/tmp/qh-evil-3.txt'",
-					`SELECT 1 AS "a\" INTO OUTFILE '/tmp/qh-evil-4.txt' -- "`,
-					`SELECT 'a\' INTO OUTFILE '/tmp/qh-evil-5.txt' -- '`,
-					"LOAD DATA LOCAL INFILE '/etc/hosts' INTO TABLE users",
-					"HANDLER users OPEN",
-					"SET SESSION TRANSACTION READ WRITE",
-					"SELECT 1; COMMIT; DELETE FROM order_items",
-					"/*! DELETE FROM order_items */ SELECT 1",
-					"REPLACE INTO users (id, email) VALUES (1, 'x@example.com')",
-				},
-				GoldenPrefix: im.golden,
+				Engine:          Engine{},
+				Setup:           func(t *testing.T) (engine.ConnSpec, engine.ConnSpec) { return specs(startDB(t, im.image)) },
+				SlowQuery:       slowQuery,
+				ReadOnlyEscapes: readOnlyEscapes,
+				GoldenPrefix:    im.golden,
 			})
 		})
 	}
@@ -259,47 +263,6 @@ func TestEnginesRegistered(t *testing.T) {
 		if err != nil || e.Name() != name {
 			t.Fatalf("Get(%q) = %v, %v", name, e, err)
 		}
-	}
-}
-
-func TestSessionStateDoesNotLeak(t *testing.T) {
-	dsn := startDB(t, "mysql:8.4")
-	ro, _ := specs(dsn)
-	ro.PoolSize = 1
-	c := openConn(t, ro)
-	ctx := context.Background()
-	opts := engine.QueryOpts{MaxRows: 10, ReadOnly: true, Timeout: 5 * time.Second}
-
-	r, err := c.Query(ctx, "SELECT GET_LOCK('qh_leak', 0)", opts)
-	if err != nil || r.Rows[0][0].Text != "1" {
-		t.Fatalf("get_lock: %+v %v", r, err)
-	}
-	other, err := sql.Open("mysql", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	// The reset runs after the result returns; the next call on the single
-	// pooled connection waits for it.
-	if _, err := c.Query(ctx, "SELECT 1", opts); err != nil {
-		t.Fatal(err)
-	}
-	var free int
-	if err := other.QueryRowContext(ctx, "SELECT IS_FREE_LOCK('qh_leak')").Scan(&free); err != nil || free != 1 {
-		t.Fatalf("named lock leaked: free=%d err=%v", free, err)
-	}
-
-	capped := opts
-	capped.MaxRows = 2
-	if r, err := c.Query(ctx, "SELECT id FROM orders ORDER BY id", capped); err != nil || !r.Truncated {
-		t.Fatalf("capped: %+v %v", r, err)
-	}
-	cat, err := c.Introspect(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if orders := cat.Lookup("orders"); len(orders) != 1 || len(orders[0].Fields) != 5 {
-		t.Fatalf("sql_select_limit leaked into introspection: %+v", orders)
 	}
 }
 

@@ -4,12 +4,19 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	gomysql "github.com/go-sql-driver/mysql"
 )
 
+// preparationScript accepts the protected path's statements. SET
+// @qh_released is the control session's reset; query sessions are closed
+// instead of reset.
 func preparationScript(t *testing.T) *scriptConnector {
 	t.Helper()
 	return &scriptConnector{handle: func(_ context.Context, id int, q string, a []driver.NamedValue) ([][]driver.Value, error) {
@@ -68,7 +75,7 @@ func TestWriteControlPreparation(t *testing.T) {
 		t.Fatalf("opened %d sessions, want exactly two", opened)
 	}
 	events := s.snapshot()
-	if len(events) != 10 || !strings.HasPrefix(events[0], "2:START TRANSACTION") || !strings.HasPrefix(events[1], "1:SET test_limits") || !strings.HasPrefix(events[2], "1:START TRANSACTION") || !strings.Contains(events[3], "1:SELECT /* qh_cancel_") || !strings.HasPrefix(events[4], "2:SELECT @@server_uuid, IS_USED_LOCK") || events[5] != "1:UNLOCK TABLES" || events[6] != "1:ROLLBACK" || !strings.HasPrefix(events[7], "1:SET @qh_released") || events[8] != "2:ROLLBACK" || !strings.HasPrefix(events[9], "2:SET @qh_released") {
+	if len(events) != 10 || !strings.HasPrefix(events[0], "2:START TRANSACTION") || !strings.HasPrefix(events[1], "1:SET test_limits") || !strings.HasPrefix(events[2], "1:START TRANSACTION") || !strings.Contains(events[3], "1:SELECT /* qh_cancel_") || !strings.HasPrefix(events[4], "2:SELECT @@server_uuid, IS_USED_LOCK") || events[5] != "1:UNLOCK TABLES" || events[6] != "1:ROLLBACK" || events[7] != "close:1" || events[8] != "2:ROLLBACK" || !strings.HasPrefix(events[9], "2:SET @qh_released") {
 		t.Fatalf("unexpected session/order: %v", events)
 	}
 	for _, e := range s.snapshot() {
@@ -120,7 +127,99 @@ func TestWritePreparationFailure(t *testing.T) {
 			if owner.db.Stats().InUse != 0 {
 				t.Fatal("query leaked")
 			}
+			if failure == "setup" {
+				// The query session's setup statement failed, so it has no
+				// transaction to end and gets no more SQL.
+				for _, e := range s.snapshot() {
+					if e == "1:UNLOCK TABLES" || e == "1:ROLLBACK" {
+						t.Errorf("query session got %q after a failed setup statement: %v", e, s.snapshot())
+					}
+				}
+				if owner.db.Stats().OpenConnections != 0 {
+					t.Error("query session pooled after a failed setup statement")
+				}
+			}
 		})
+	}
+}
+
+// TestWritePreparationSessionRefusal runs three protected calls whose setup
+// statement fails with error 1231, the session check's rejection. Each call
+// returns the session refusal unchanged. The query session gets no SQL after
+// the setup statement and is closed. The control session is rolled back,
+// reset and returned to its pool, so all three calls share it, and no KILL is
+// sent.
+func TestWritePreparationSessionRefusal(t *testing.T) {
+	s := preparationScript(t)
+	base := s.handle
+	s.handle = func(ctx context.Context, id int, q string, a []driver.NamedValue) ([][]driver.Value, error) {
+		if q == "SET test_limits" {
+			return nil, &gomysql.MySQLError{Number: 1231, SQLState: [5]byte{'4', '2', '0', '0', '0'},
+				Message: "Variable 'time_zone' can't be set to the value of 'NULL'"}
+		}
+		return base(ctx, id, q, a)
+	}
+	owner := &conn{db: scriptDB(t, s)}
+	w := newWriteCanceler(owner, s, 1)
+	defer w.Close()
+	const calls = 3
+	for i := range calls {
+		call, err := w.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, err := owner.db.Conn(call.Context())
+		if err != nil {
+			call.Cleanup(false)
+			t.Fatal(err)
+		}
+		err = call.Prepare(sc, "SET test_limits")
+		r := call.Cleanup(false)
+		assertRefusal(t, err)
+		if strings.Contains(err.Error(), "could not prepare") || strings.Contains(err.Error(), "time_zone") {
+			t.Fatalf("call %d: refusal = %q", i+1, err)
+		}
+		if r.Err != nil || r.Committed {
+			t.Fatalf("call %d: cleanup = %+v", i+1, r)
+		}
+		if st := owner.db.Stats(); st.OpenConnections != 0 || st.InUse != 0 {
+			t.Fatalf("call %d: query pool %+v; want the query session closed", i+1, st)
+		}
+		if st := w.control.Stats(); st.OpenConnections != 1 || st.InUse != 0 || st.Idle != 1 {
+			t.Fatalf("call %d: control pool %+v; want one idle session", i+1, st)
+		}
+	}
+	events := s.snapshot()
+	s.mu.Lock()
+	opened := s.next
+	s.mu.Unlock()
+	if opened != calls+1 {
+		t.Fatalf("opened %d sessions, want %d query sessions and one control session: %v", opened, calls, events)
+	}
+	// Session 2 is the control session, created by the first call's Prepare
+	// after its query session (1). Later query sessions are 3 and 4.
+	const control = 2
+	var want []string
+	for _, query := range []int{1, 3, 4} {
+		want = append(want,
+			fmt.Sprintf("%d:START TRANSACTION", control),
+			fmt.Sprintf("%d:SET test_limits", query),
+			fmt.Sprintf("close:%d", query),
+			fmt.Sprintf("%d:ROLLBACK", control),
+			fmt.Sprintf("%d:SET @qh_released", control))
+	}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v; want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] && !(strings.HasSuffix(want[i], "SET @qh_released") && strings.HasPrefix(events[i], want[i])) {
+			t.Fatalf("event %d = %q; want %q\nevents: %v", i, events[i], want[i], events)
+		}
+	}
+	for _, e := range events {
+		if strings.Contains(e, "KILL") || e == fmt.Sprintf("close:%d", control) {
+			t.Fatalf("refused call sent %q: %v", e, events)
+		}
 	}
 }
 func TestWriteCloseDuringPreparation(t *testing.T) {
@@ -202,11 +301,22 @@ func TestWriteFinishAcknowledgement(t *testing.T) {
 			if owner.db.Stats().OpenConnections != 0 {
 				t.Fatal("uncertain reset pooled")
 			}
+			// finish ends a call session's transaction and sends no reset.
+			s.closeErr = func(int) error { return errors.New("close failed") }
+			before := len(s.snapshot())
 			sc, _ = owner.db.Conn(context.Background())
 			err := owner.finish(sc, commit, true)
-			sc.Close()
-			if (err == nil) != commit {
-				t.Fatalf("legacy result: %v", err)
+			dispose(sc)
+			if err != nil {
+				t.Fatalf("finish = %v", err)
+			}
+			end := map[bool]string{false: "ROLLBACK", true: "COMMIT"}[commit]
+			want := []string{"2:UNLOCK TABLES", "2:" + end, "close:2"}
+			if got := s.snapshot()[before:]; !slices.Equal(got, want) {
+				t.Fatalf("call session events = %v; want %v", got, want)
+			}
+			if owner.db.Stats().OpenConnections != 0 {
+				t.Fatal("call session pooled")
 			}
 		})
 	}

@@ -51,8 +51,17 @@ type indexRow struct {
 	column               sql.NullString
 }
 
+// queryRows runs one catalog query on a session from acquire, so a failure to
+// get or connect that session is mapped as in a call: the caller's context,
+// then the slot wait, then acquireErr. The session changes no state and goes
+// back to the pool.
 func (c *conn) queryRows(ctx context.Context, q string, args []any, each func(*sql.Rows) error) error {
-	rows, err := c.db.QueryContext(ctx, q, args...)
+	sc, err := c.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer sc.Close()
+	rows, err := sc.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -73,6 +82,10 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 		indexes []indexRow
 	)
 	g, gctx := errgroup.WithContext(ctx)
+	// Each query holds its session until its rows are read. Running no more
+	// queries than the pool has sessions keeps them from waiting on each
+	// other's sessions, which would count against slotWait.
+	g.SetLimit(max(c.db.Stats().MaxOpenConnections, 1))
 	g.Go(func() error {
 		f, args := c.filter("TABLE_SCHEMA")
 		return c.queryRows(gctx, `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_ROWS, COALESCE(TABLE_COMMENT, '')

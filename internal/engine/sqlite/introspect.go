@@ -25,6 +25,7 @@ const (
 )
 
 func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
+	mark := c.kindMark()
 	sc, err := c.acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -36,7 +37,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 	pkPos := map[string]map[int]string{}
 	rows, err := sc.QueryContext(ctx, columnsSQL)
 	if err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	for rows.Next() {
 		var table, kind, col, typ string
@@ -44,7 +45,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 		var dflt sql.NullString
 		if err := rows.Scan(&table, &kind, &col, &typ, &notNull, &dflt, &pk); err != nil {
 			rows.Close()
-			return nil, classify(ctx, err)
+			return nil, c.classify(ctx, mark, err)
 		}
 		o := objs[table]
 		if o == nil {
@@ -68,7 +69,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	for table, pos := range pkPos {
 		keys := make([]int, 0, len(pos))
@@ -83,7 +84,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 
 	rows, err = sc.QueryContext(ctx, foreignKeysSQL)
 	if err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	type fkKey struct {
 		table string
@@ -97,7 +98,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 		var id int
 		if err := rows.Scan(&table, &id, &ref, &from, &to); err != nil {
 			rows.Close()
-			return nil, classify(ctx, err)
+			return nil, c.classify(ctx, mark, err)
 		}
 		k := fkKey{table, id}
 		fk := fks[k]
@@ -111,7 +112,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	for _, k := range order {
 		fk := fks[k]
@@ -129,7 +130,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 
 	rows, err = sc.QueryContext(ctx, indexesSQL)
 	if err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	idx := map[string]*engine.Index{}
 	var idxOrder []struct{ table, name string }
@@ -139,7 +140,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 		var col sql.NullString
 		if err := rows.Scan(&table, &name, &unique, &origin, &col); err != nil {
 			rows.Close()
-			return nil, classify(ctx, err)
+			return nil, c.classify(ctx, mark, err)
 		}
 		if origin == "pk" {
 			continue
@@ -158,7 +159,7 @@ func (c *conn) Introspect(ctx context.Context) (*engine.Catalog, error) {
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return nil, classify(ctx, err)
+		return nil, c.classify(ctx, mark, err)
 	}
 	for _, e := range idxOrder {
 		if o := objs[e.table]; o != nil {

@@ -45,8 +45,19 @@ func TestAttachRejectedOnReadWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	target := filepath.Join(t.TempDir(), "attached.db")
-	_, err = c.Query(context.Background(), "ATTACH DATABASE '"+target+"' AS x", engine.QueryOpts{MaxRows: 10})
+	attachRejected(t, c, filepath.Join(t.TempDir(), "attached.db"))
+}
+
+// Under a FileRoot, ATTACH is refused for a file inside the workspace
+// directory too.
+func TestAttachRejectedOnReadWriteUnderRoot(t *testing.T) {
+	e := newRootEnv(t, nil)
+	attachRejected(t, e.mustOpen(t, e.db, engine.ModeRW, 1), filepath.Join(e.root, "attached.db"))
+}
+
+func attachRejected(t *testing.T, c engine.Conn, target string) {
+	t.Helper()
+	_, err := c.Query(context.Background(), "ATTACH DATABASE '"+target+"' AS x", engine.QueryOpts{MaxRows: 10})
 	if err == nil || !strings.Contains(err.Error(), "error[invalid]") {
 		t.Fatalf("attach on rw: %v", err)
 	}

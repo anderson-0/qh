@@ -209,8 +209,11 @@ prefixes your network uses, such as 6to4 or Teredo, with `--deny-cidr`. Use `--a
 allow a local database (this does not help when qh runs in a container, because the host's databases are not
 on the container's loopback; see the `host.docker.internal` note under Install), and `--deny-cidr` to block
 more (for example your private ranges). SQLite is off unless you pass `--sqlite-root DIR`; files must
-then live under `DIR/<workspace>/`, so each workspace sees only its own directory. Each API key may run 4
-queries at once; an extra request waits up to 10 s for a free slot, then gets HTTP 429.
+then live under `DIR/<workspace>/`, so each workspace sees only its own directory. qh opens every file SQLite
+uses for these connections, including journal and WAL files, through that directory. It refuses hard-linked and
+special files, links with absolute targets, links that lead out of the directory, and a workspace directory that
+is itself a link; link `--sqlite-root` itself instead. On Windows, server mode does not open SQLite files yet.
+Each API key may run 4 queries at once; an extra request waits up to 10 s for a free slot, then gets HTTP 429.
 
 Server mode ignores `PG*` environment variables (it unsets them at startup and names them on stderr), and a
 Postgres connection string may only use these settings: `host`, `port`, `dbname`, `user`, `password`,

@@ -25,10 +25,19 @@ func openConn(t *testing.T, mode engine.Mode) *conn {
 // TestReadOnlyLayers calls run directly, bypassing the classifier, so each
 // protection below the classifier is tested on its own.
 func TestReadOnlyLayers(t *testing.T) {
+	readOnlyLayers(t, openConn(t, engine.ModeRO), t.TempDir())
+}
+
+// The same protections hold under a FileRoot, for files inside the
+// workspace directory.
+func TestReadOnlyLayersUnderRoot(t *testing.T) {
+	e := newRootEnv(t, nil)
+	readOnlyLayers(t, e.mustOpen(t, e.db, engine.ModeRO, 1), e.root)
+}
+
+func readOnlyLayers(t *testing.T, c *conn, dir string) {
 	ctx := context.Background()
-	c := openConn(t, engine.ModeRO)
 	opts := engine.QueryOpts{MaxRows: 10, Timeout: 10 * time.Second}
-	dir := t.TempDir()
 
 	for name, q := range map[string]string{
 		"attach": "ATTACH DATABASE '" + filepath.Join(dir, "a.db") + "' AS evil",

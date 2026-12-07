@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1312,6 +1311,10 @@ func TestRootRefusalTable(t *testing.T) {
 	}
 }
 
+// mkfifo creates a FIFO with a system call, so the test needs no mkfifo
+// command (the release image has none); platforms without FIFOs fail.
+var mkfifo = func(string) error { return errors.New("no FIFOs on this platform") }
+
 // fileKind plants a file of a kind other than a regular file with one link.
 type fileKind struct {
 	name  string
@@ -1320,8 +1323,8 @@ type fileKind struct {
 
 var fileKinds = []fileKind{
 	{"fifo", func(t *testing.T, path string) {
-		if out, err := exec.Command("mkfifo", path).CombinedOutput(); err != nil {
-			t.Fatalf("mkfifo: %v: %s", err, out)
+		if err := mkfifo(path); err != nil {
+			t.Fatalf("mkfifo: %v", err)
 		}
 	}},
 	{"socket", func(t *testing.T, path string) {
